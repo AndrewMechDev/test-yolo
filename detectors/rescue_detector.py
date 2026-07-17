@@ -47,8 +47,14 @@ class RescueDetector:
             self.model.to(device)
         self.device = device
 
-    def process(self, frame, conf_env=CONF_ENV_DEFAULT):
-        results = self.model.predict(frame, conf=conf_env, device=self.device, verbose=False)
+    def process(self, infer_frame, conf_env=CONF_ENV_DEFAULT):
+        """
+        infer_frame: frame LIMPIO usado unicamente para inferencia. No debe
+            llegar con anotaciones de otros detectores dibujadas encima.
+        No dibuja nada — el llamador compone el resultado sobre su propio
+        canvas con `result.plot(img=canvas)`.
+        """
+        results = self.model.predict(infer_frame, conf=conf_env, device=self.device, verbose=False)
         return results[0] if results else None
 
     def extract_access(self, result, conf_env=CONF_ENV_DEFAULT):

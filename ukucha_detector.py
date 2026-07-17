@@ -153,34 +153,43 @@ def main():
             diag = hypot(w, h)
             now = time.monotonic()
 
+            # Copia LIMPIA del frame de camara: se usa SOLO para inferencia en
+            # los 3 modelos. 'frame' es el canvas que acumula las anotaciones
+            # y es lo que finalmente se muestra. Si se infiere sobre un frame
+            # ya dibujado (cajas/texto de un detector anterior), el modelo
+            # siguiente interpreta esos pixeles como si fueran parte real de
+            # la escena — degrada deteccion en cadena. Por eso cada detector
+            # recibe infer_frame para inferir y frame (canvas) para dibujar.
+            infer_frame = frame.copy()
+
             hay_alerta_caida = False
             hay_critica_caida = False
             victims, n_rescuer, n_epp = [], 0, 0
             accesses = []
             n_env = 0
 
-            # 1) Caidas — sobre el frame original, antes de anotar otras capas
+            # 1) Caidas — infiere sobre infer_frame, dibuja sobre frame (canvas)
             if fall_detector is not None:
-                info_fall = fall_detector.process(frame, now, mostrar_landmarks=True, device=device)
+                info_fall = fall_detector.process(infer_frame, now, mostrar_landmarks=True,
+                                                   device=device, canvas=frame)
                 hay_alerta_caida = info_fall["hay_alerta"]
                 hay_critica_caida = info_fall["hay_critica"]
 
-            # 2) Entorno/escombros (DRespNeT) — cada N frames, el mas costoso
+            # 2) Entorno/escombros (DRespNeT) — infiere sobre infer_frame,
+            #    cada N frames (el mas costoso); fusiona sobre frame (canvas)
             if rescue_detector is not None:
                 if args.env_every <= 1 or frame_idx % args.env_every == 0 or last_env_result is None:
-                    last_env_result = rescue_detector.process(frame, conf_env=args.conf_env)
+                    last_env_result = rescue_detector.process(infer_frame, conf_env=args.conf_env)
                 if last_env_result is not None:
-                    # Fusiona las mascaras/cajas de entorno sobre el frame ya anotado
-                    env_annotated = last_env_result.plot(img=frame)
-                    frame[:] = env_annotated
+                    frame[:] = last_env_result.plot(img=frame)
                     accesses = rescue_detector.extract_access(last_env_result, conf_env=args.conf_env)
                     n_env = rescue_detector.count_detections(last_env_result)
 
-            # 3) EPP + victima/rescatista (yolo8m, tracking)
+            # 3) EPP + victima/rescatista — infiere sobre infer_frame, dibuja sobre frame (canvas)
             if epp_detector is not None:
                 info_epp = epp_detector.process(
-                    frame, conf_victim=args.conf_victim, conf_epp=args.conf_epp,
-                    show_all_epp=args.show_all_epp,
+                    infer_frame, conf_victim=args.conf_victim, conf_epp=args.conf_epp,
+                    show_all_epp=args.show_all_epp, canvas=frame,
                 )
                 victims = info_epp["victims"]
                 n_rescuer = info_epp["n_rescuer"]

@@ -18,6 +18,7 @@ webcam_fall.py se mantiene intacto como entry-point standalone.
 import math
 import time
 from collections import deque
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -27,7 +28,10 @@ from ultralytics import YOLO
 # ──────────────────────────────────────────────
 # CONFIGURACION
 # ──────────────────────────────────────────────
-MODELO_YOLO = "yolov8n.pt"
+# Anclado a models/ (igual que epp_detector.py y rescue_detector.py) para no
+# depender del directorio de trabajo actual. webcam_fall.py mantiene su propia
+# copia en la raiz del proyecto y no se toca — este es un duplicado deliberado.
+MODELO_YOLO = str(Path(__file__).resolve().parents[1] / "models" / "yolov8n.pt")
 MIN_VISIBILIDAD = 0.5
 MIN_VISIBILIDAD_PARCIAL = 0.3
 MIN_ALTO_BBOX = 60
@@ -493,8 +497,22 @@ class FallDetector:
     def close(self):
         self.pose.close()
 
-    def process(self, frame, now, mostrar_landmarks=True, device=None):
-        resultados = self.model(frame, verbose=False, device=device)
+    def process(self, infer_frame, now, mostrar_landmarks=True, device=None, canvas=None):
+        """
+        infer_frame: frame LIMPIO usado unicamente para inferencia (YOLO +
+            MediaPipe Pose). Nunca debe llegar con anotaciones de otros
+            detectores dibujadas encima — eso contamina la deteccion (el
+            modelo interpretaria cajas/texto de colores como parte de la
+            escena real).
+        canvas: frame donde se dibujan cajas/esqueleto/texto. Si es None,
+            se usa infer_frame (uso standalone, solo esta capa). En el
+            pipeline unificado (ukucha_detector.py) debe ser el frame
+            compartido que acumula las 3 capas.
+        """
+        if canvas is None:
+            canvas = infer_frame
+
+        resultados = self.model(infer_frame, verbose=False, device=device)
 
         current_boxes = []
         detections = []
@@ -533,12 +551,12 @@ class FallDetector:
                 continue
 
             if self.tracker.es_objeto(pid):
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (80, 80, 80), 1)
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), (80, 80, 80), 1)
                 continue
 
-            y1c, y2c = max(0, y1), min(frame.shape[0], y2)
-            x1c, x2c = max(0, x1), min(frame.shape[1], x2)
-            persona = frame[y1c:y2c, x1c:x2c]
+            y1c, y2c = max(0, y1), min(infer_frame.shape[0], y2)
+            x1c, x2c = max(0, x1), min(infer_frame.shape[1], x2)
+            persona = infer_frame[y1c:y2c, x1c:x2c]
             if persona.size == 0:
                 continue
 
@@ -550,23 +568,23 @@ class FallDetector:
 
             if not pose_result.pose_landmarks:
                 self.tracker.marcar_sin_pose(pid)
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (128, 128, 128), 1)
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), (128, 128, 128), 1)
                 continue
 
             self.tracker.marcar_con_pose(pid)
 
             lm = pose_result.pose_landmarks.landmark
             modo = evaluar_visibilidad(lm, alto_box, ancho_box,
-                                       frame.shape[0], frame.shape[1])
+                                       infer_frame.shape[0], infer_frame.shape[1])
 
             if modo == 'muy_cerca':
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (100, 100, 255), 2)
-                cv2.putText(frame, "MUY CERCA - alejarse", (x1 + 5, y1 + 25),
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), (100, 100, 255), 2)
+                cv2.putText(canvas, "MUY CERCA - alejarse", (x1 + 5, y1 + 25),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (100, 100, 255), 2)
                 continue
 
             if modo == 'insuficiente':
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (128, 128, 128), 1)
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), (128, 128, 128), 1)
                 continue
 
             if not pose_result.pose_world_landmarks:
@@ -601,25 +619,28 @@ class FallDetector:
                 hay_critica = True
 
             if mostrar_landmarks:
+                # canvas[y1c:y2c, x1c:x2c] es una vista (no copia) sobre canvas:
+                # dibujar sobre ella muta canvas directamente, sin pisar
+                # infer_frame ni requerir pegar de vuelta.
+                canvas_crop = canvas[y1c:y2c, x1c:x2c]
                 mp_drawing.draw_landmarks(
-                    persona, pose_result.pose_landmarks, mp_pose.POSE_CONNECTIONS
+                    canvas_crop, pose_result.pose_landmarks, mp_pose.POSE_CONNECTIONS
                 )
-                frame[y1c:y2c, x1c:x2c] = persona
 
-            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
 
             t3 = f"{dbg['torso3d']:.0f}" if dbg['torso3d'] is not None else "-"
             cm = f"{dbg['compact']:.1f}" if dbg['compact'] is not None else "-"
             ns = dbg.get('n_signals', 0)
             label = f"{estado_display} T:{t3} C:{cm} S:{score_display:.0%} [{ns}s]"
             (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 2)
-            cv2.rectangle(frame, (x1, y1 - th - 10), (x1 + tw, y1), color, -1)
-            cv2.putText(frame, label, (x1, y1 - 5),
+            cv2.rectangle(canvas, (x1, y1 - th - 10), (x1 + tw, y1), color, -1)
+            cv2.putText(canvas, label, (x1, y1 - 5),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
 
             if ps.alerta_critica and modo == 'completo':
                 secs = f"{ps.tiempo_en_suelo:.0f}s"
-                cv2.putText(frame, secs, (x1, y2 + 20),
+                cv2.putText(canvas, secs, (x1, y2 + 20),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
 
             personas_info.append({

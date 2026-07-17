@@ -78,16 +78,26 @@ class EppDetector:
             self.model.to(device)
         self.device = device
 
-    def process(self, frame, conf_victim=CONF_VICTIM_DEFAULT,
-                conf_epp=CONF_EPP_DEFAULT, show_all_epp=False, track=True):
+    def process(self, infer_frame, conf_victim=CONF_VICTIM_DEFAULT,
+                conf_epp=CONF_EPP_DEFAULT, show_all_epp=False, track=True,
+                canvas=None):
+        """
+        infer_frame: frame LIMPIO usado unicamente para inferencia. No debe
+            llegar con anotaciones de otros detectores dibujadas encima.
+        canvas: frame donde se dibujan las cajas. Si es None, se usa
+            infer_frame (uso standalone).
+        """
+        if canvas is None:
+            canvas = infer_frame
+
         if track:
             results = self.model.track(
-                frame, persist=True, conf=min(conf_victim, conf_epp),
+                infer_frame, persist=True, conf=min(conf_victim, conf_epp),
                 device=self.device, verbose=False, tracker="bytetrack.yaml",
             )
         else:
             results = self.model.predict(
-                frame, conf=min(conf_victim, conf_epp),
+                infer_frame, conf=min(conf_victim, conf_epp),
                 device=self.device, verbose=False,
             )
 
@@ -117,11 +127,11 @@ class EppDetector:
         n_rescuer = 0
         for tid, pbox in persons:
             if any(_inside(_center(rb), pbox) for rb in rescuer_boxes):
-                _label_box(frame, pbox, COL_RESCUER,
+                _label_box(canvas, pbox, COL_RESCUER,
                            f"RESCATISTA{'' if tid is None else ' #' + str(tid)}")
                 n_rescuer += 1
             else:
-                _label_box(frame, pbox, COL_VICTIM,
+                _label_box(canvas, pbox, COL_VICTIM,
                            f"VICTIMA{'' if tid is None else ' #' + str(tid)}")
                 victims.append((tid, pbox))
 
@@ -129,12 +139,12 @@ class EppDetector:
             c = _center(xy)
             if any(_inside(c, pb) for _, pb in persons):
                 continue
-            _label_box(frame, xy, COL_VICTIM,
+            _label_box(canvas, xy, COL_VICTIM,
                        f"VICTIMA? {nm}{'' if tid is None else ' #' + str(tid)}")
             victims.append((tid, xy))
 
         for nm, xy, conf, _ in equip:
-            _label_box(frame, xy, COL_EQUIP, f"EPP:{nm} {conf:.2f}")
+            _label_box(canvas, xy, COL_EQUIP, f"EPP:{nm} {conf:.2f}")
 
         return {"victims": victims, "n_rescuer": n_rescuer, "n_epp": len(equip)}
 
