@@ -1,15 +1,21 @@
 """
 UKUCHA Fall Detector — Deteccion de caidas en tiempo real.
-Usa YOLOv8 + MediaPipe Pose con un sistema de 4 senales:
-  1. Angulo 3D del torso (world landmarks, inmune a perspectiva)
-  2. Ratio de extension de piernas (3D, detecta sentado/acostado)
-  3. Angulo 2D cabeza-tobillos (complementario)
-  4. Aspect ratio del bounding box
+
+Sistema de 5 senales ponderadas:
+  1. Angulo 3D del torso (world landmarks)
+  2. Ratio de extension de piernas (3D)
+  3. Compactacion vertical de keypoints (2D)
+  4. Angulo 2D cabeza-tobillos
+  5. Aspect ratio del bounding box
+
+Tracking por IoU entre frames, 5 estados de postura,
+deteccion de transicion temporal, y alerta escalada.
 """
 import os
 os.environ["LC_ALL"] = "en_US.UTF-8"
 
 import math
+import time
 import cv2
 import numpy as np
 from collections import deque
@@ -20,14 +26,25 @@ import mediapipe as mp
 # CONFIGURACION
 # ──────────────────────────────────────────────
 FUENTE_VIDEO = 0
-FRAMES_CONFIRMAR = 3
 MOSTRAR_LANDMARKS = True
 MODELO_YOLO = "yolov8n.pt"
 MIN_VISIBILIDAD = 0.5
 MIN_ALTO_BBOX = 80
 
+# Umbrales de score para clasificacion base
 UMBRAL_SCORE_CAIDO = 0.45
 UMBRAL_SCORE_CAYENDO = 0.25
+UMBRAL_SCORE_SENTADO = 0.30
+
+# Transicion temporal
+DELTA_CAYENDO = 0.10
+FRAMES_CONFIRMAR = 4
+
+# Alerta escalada
+SEGUNDOS_ALERTA_CRITICA = 5
+
+# Tracking IoU
+IOU_MIN_MATCH = 0.3
 # ──────────────────────────────────────────────
 
 print("Cargando modelo YOLO...")
@@ -36,23 +53,38 @@ print("YOLO cargado OK.")
 
 mp_pose = mp.solutions.pose
 mp_drawing = mp.solutions.drawing_utils
-
 LM = mp_pose.PoseLandmark
-historiales: dict[int, deque] = {}
+
+_TORSO_LM = [LM.LEFT_SHOULDER, LM.RIGHT_SHOULDER, LM.LEFT_HIP, LM.RIGHT_HIP]
+_KNEE_LM = [LM.LEFT_KNEE, LM.RIGHT_KNEE]
+_ANKLE_LM = [LM.LEFT_ANKLE, LM.RIGHT_ANKLE]
+
+_ALL_BODY_LM = [
+    LM.NOSE,
+    LM.LEFT_SHOULDER, LM.RIGHT_SHOULDER,
+    LM.LEFT_ELBOW, LM.RIGHT_ELBOW,
+    LM.LEFT_WRIST, LM.RIGHT_WRIST,
+    LM.LEFT_HIP, LM.RIGHT_HIP,
+    LM.LEFT_KNEE, LM.RIGHT_KNEE,
+    LM.LEFT_ANKLE, LM.RIGHT_ANKLE,
+]
+
+COLORES = {
+    "DE PIE":        (0, 200, 0),
+    "SENTADO":       (0, 200, 200),
+    "CAYENDO":       (0, 165, 255),
+    "EN EL SUELO":   (0, 0, 255),
+    "RECUPERANDOSE": (255, 165, 0),
+}
 
 
-# ── Indices de landmarks ──
-_TORSO_LANDMARKS = [LM.LEFT_SHOULDER, LM.RIGHT_SHOULDER, LM.LEFT_HIP, LM.RIGHT_HIP]
-_KNEE_LANDMARKS = [LM.LEFT_KNEE, LM.RIGHT_KNEE]
-_ANKLE_LANDMARKS = [LM.LEFT_ANKLE, LM.RIGHT_ANKLE]
-
+# ── Utilidades ──
 
 def _vis(landmarks, punto):
     return landmarks[punto.value].visibility > MIN_VISIBILIDAD
 
 
 def _normalizar(valor, bajo, alto):
-    """Normaliza valor a [0, 1] entre umbrales."""
     if valor <= bajo:
         return 0.0
     if valor >= alto:
@@ -61,7 +93,6 @@ def _normalizar(valor, bajo, alto):
 
 
 def _angulo_3d_vs_vertical(vec):
-    """Angulo en grados entre un vector 3D y el eje vertical (Y+)."""
     vertical = np.array([0.0, 1.0, 0.0])
     norm = np.linalg.norm(vec)
     if norm < 1e-6:
@@ -71,48 +102,52 @@ def _angulo_3d_vs_vertical(vec):
 
 
 def _angulo_2d(punto_bajo, punto_alto):
-    """Angulo respecto a la vertical entre dos puntos 2D."""
     dy = punto_bajo[1] - punto_alto[1]
     dx = punto_bajo[0] - punto_alto[0]
     return abs(90 - np.degrees(math.atan2(dy, dx)))
 
 
-def torso_visible(landmarks):
-    return all(_vis(landmarks, p) for p in _TORSO_LANDMARKS)
-
-
 def _promedio_3d(wl, puntos):
-    """Promedio de coordenadas 3D de una lista de landmarks."""
     coords = np.array([[wl[p.value].x, wl[p.value].y, wl[p.value].z] for p in puntos])
     return coords.mean(axis=0)
 
 
+def torso_visible(landmarks):
+    return all(_vis(landmarks, p) for p in _TORSO_LM)
+
+
+def _calcular_iou(box_a, box_b):
+    x1 = max(box_a[0], box_b[0])
+    y1 = max(box_a[1], box_b[1])
+    x2 = min(box_a[2], box_b[2])
+    y2 = min(box_a[3], box_b[3])
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    area_a = (box_a[2] - box_a[0]) * (box_a[3] - box_a[1])
+    area_b = (box_b[2] - box_b[0]) * (box_b[3] - box_b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+# ── Scoring multi-senal ──
+
 def calcular_score_caida(landmarks, world_landmarks, w_p, h_p, alto_box, ancho_box):
-    """
-    Sistema de 4 senales con pesos dinamicos.
-    Retorna (score, debug_dict).
-    """
     wl = world_landmarks
     signals = {}
     weights = {}
 
-    # ── Senal 1: Angulo 3D del torso (world landmarks) ──
+    # Senal 1: Angulo 3D del torso
     hombro_3d = _promedio_3d(wl, [LM.LEFT_SHOULDER, LM.RIGHT_SHOULDER])
     cadera_3d = _promedio_3d(wl, [LM.LEFT_HIP, LM.RIGHT_HIP])
     torso_vec = cadera_3d - hombro_3d
     angulo_torso_3d = _angulo_3d_vs_vertical(torso_vec)
-
     signals['torso3d'] = _normalizar(angulo_torso_3d, 15, 45)
-    weights['torso3d'] = 0.25
+    weights['torso3d'] = 0.20
 
-    # ── Senal 2: Ratio de extension de piernas (3D) ──
-    angulo_piernas = None
-    rodillas_vis = any(_vis(landmarks, p) for p in _KNEE_LANDMARKS)
-
+    # Senal 2: Ratio de extension de piernas (3D)
+    ratio_pierna = None
+    rodillas_vis = [p for p in _KNEE_LM if _vis(landmarks, p)]
     if rodillas_vis:
-        rodillas_visibles = [p for p in _KNEE_LANDMARKS if _vis(landmarks, p)]
-        rodilla_3d = _promedio_3d(wl, rodillas_visibles)
-
+        rodilla_3d = _promedio_3d(wl, rodillas_vis)
         torso_h = abs(cadera_3d[1] - hombro_3d[1])
         caida_pierna = rodilla_3d[1] - cadera_3d[1]
         ratio_pierna = caida_pierna / max(torso_h, 0.01)
@@ -123,15 +158,30 @@ def calcular_score_caida(landmarks, world_landmarks, w_p, h_p, alto_box, ancho_b
             signals['piernas'] = 1.0
         else:
             signals['piernas'] = 1.0 - (ratio_pierna - 0.15) / (0.7 - 0.15)
+        weights['piernas'] = 0.25
 
-        angulo_piernas = ratio_pierna
-        weights['piernas'] = 0.30
+    # Senal 3: Compactacion vertical de keypoints
+    visibles = [p for p in _ALL_BODY_LM if _vis(landmarks, p)]
+    compactacion = None
+    if len(visibles) >= 5:
+        xs = [landmarks[p.value].x * w_p for p in visibles]
+        ys = [landmarks[p.value].y * h_p for p in visibles]
+        spread_x = max(xs) - min(xs)
+        spread_y = max(ys) - min(ys)
+        compactacion = spread_y / max(spread_x, 1.0)
 
-    # ── Senal 3: Angulo 2D cabeza-tobillos ──
+        if compactacion >= 2.0:
+            signals['compact'] = 0.0
+        elif compactacion <= 0.7:
+            signals['compact'] = 1.0
+        else:
+            signals['compact'] = (2.0 - compactacion) / (2.0 - 0.7)
+        weights['compact'] = 0.20
+
+    # Senal 4: Angulo 2D cabeza-tobillos
     angulo_cuerpo_2d = None
     nariz = landmarks[LM.NOSE.value]
-    tobillos_vis = [p for p in _ANKLE_LANDMARKS if _vis(landmarks, p)]
-
+    tobillos_vis = [p for p in _ANKLE_LM if _vis(landmarks, p)]
     if nariz.visibility > MIN_VISIBILIDAD and tobillos_vis:
         coords_tobillos = [
             (landmarks[p.value].x * w_p, landmarks[p.value].y * h_p)
@@ -144,9 +194,9 @@ def calcular_score_caida(landmarks, world_landmarks, w_p, h_p, alto_box, ancho_b
         cabeza = (nariz.x * w_p, nariz.y * h_p)
         angulo_cuerpo_2d = _angulo_2d(tobillo_centro, cabeza)
         signals['cuerpo2d'] = _normalizar(angulo_cuerpo_2d, 25, 55)
-        weights['cuerpo2d'] = 0.20
+        weights['cuerpo2d'] = 0.15
 
-    # ── Senal 4: Aspect ratio del bounding box ──
+    # Senal 5: Aspect ratio del bounding box
     aspect = alto_box / max(ancho_box, 1)
     if aspect >= 1.5:
         signals['bbox'] = 0.0
@@ -154,31 +204,153 @@ def calcular_score_caida(landmarks, world_landmarks, w_p, h_p, alto_box, ancho_b
         signals['bbox'] = 1.0
     else:
         signals['bbox'] = (1.5 - aspect) / (1.5 - 0.8)
-    weights['bbox'] = 0.25
+    weights['bbox'] = 0.20
 
-    # ── Score ponderado (pesos se normalizan al total disponible) ──
     total_peso = sum(weights.values())
     score = sum(signals[k] * weights[k] for k in signals) / total_peso
 
     debug = {
         'torso3d': angulo_torso_3d,
-        'piernas': angulo_piernas,
+        'piernas': ratio_pierna,
+        'compact': compactacion,
         'cuerpo2d': angulo_cuerpo_2d,
         'aspect': aspect,
         'score': score,
-        'signals': signals,
     }
     return score, debug
 
 
-def clasificar_por_score(score):
-    if score >= UMBRAL_SCORE_CAIDO:
-        return "CAIDO", (0, 0, 255)
-    elif score >= UMBRAL_SCORE_CAYENDO:
-        return "CAYENDO", (0, 165, 255)
-    else:
-        return "DE PIE", (0, 255, 0)
+# ── Estado de persona (tracking + transicion) ──
 
+class PersonState:
+    def __init__(self, bbox):
+        self.bbox = bbox
+        self.scores = deque(maxlen=FRAMES_CONFIRMAR)
+        self.estados = deque(maxlen=FRAMES_CONFIRMAR)
+        self.score_prev = 0.0
+        self.estado_actual = "DE PIE"
+        self.tiempo_en_suelo = 0.0
+        self.ts_ultimo_suelo = None
+
+    def update(self, bbox, score, now):
+        delta = score - self.score_prev
+        self.score_prev = score
+        self.bbox = bbox
+        self.scores.append(score)
+
+        estado_base = self._clasificar_base(score)
+        estado_final = self._aplicar_transicion(estado_base, delta, now)
+
+        self.estados.append(estado_final)
+        self.estado_actual = estado_final
+        return estado_final
+
+    def _clasificar_base(self, score):
+        if score >= UMBRAL_SCORE_CAIDO:
+            return "EN EL SUELO"
+        elif score >= UMBRAL_SCORE_SENTADO:
+            return "SENTADO"
+        elif score >= UMBRAL_SCORE_CAYENDO:
+            return "CAYENDO"
+        return "DE PIE"
+
+    def _aplicar_transicion(self, estado_base, delta, now):
+        prev = self.estado_actual
+
+        if delta > DELTA_CAYENDO and prev in ("DE PIE", "SENTADO"):
+            return "CAYENDO"
+
+        if estado_base in ("EN EL SUELO", "SENTADO"):
+            if prev in ("EN EL SUELO",) and delta < -DELTA_CAYENDO:
+                self.ts_ultimo_suelo = None
+                self.tiempo_en_suelo = 0.0
+                return "RECUPERANDOSE"
+
+            if estado_base == "EN EL SUELO":
+                if self.ts_ultimo_suelo is None:
+                    self.ts_ultimo_suelo = now
+                self.tiempo_en_suelo = now - self.ts_ultimo_suelo
+            return estado_base
+
+        if estado_base == "DE PIE":
+            if prev == "RECUPERANDOSE" and len(self.scores) >= 2:
+                score_avg = sum(self.scores) / len(self.scores)
+                if score_avg < UMBRAL_SCORE_CAYENDO:
+                    self.ts_ultimo_suelo = None
+                    self.tiempo_en_suelo = 0.0
+                    return "DE PIE"
+                return "RECUPERANDOSE"
+            self.ts_ultimo_suelo = None
+            self.tiempo_en_suelo = 0.0
+
+        return estado_base
+
+    @property
+    def alerta_critica(self):
+        return self.tiempo_en_suelo >= SEGUNDOS_ALERTA_CRITICA
+
+    @property
+    def caida_confirmada(self):
+        if len(self.estados) < FRAMES_CONFIRMAR:
+            return False
+        return all(
+            e in ("CAYENDO", "EN EL SUELO", "SENTADO")
+            for e in self.estados
+        )
+
+
+# ── Tracker por IoU ──
+
+class PersonTracker:
+    def __init__(self):
+        self._personas: dict[int, PersonState] = {}
+        self._next_id = 0
+        self._prev_boxes: dict[int, tuple] = {}
+
+    def match(self, boxes_actuales):
+        matched = {}
+        used_prev = set()
+        used_curr = set()
+
+        pairs = []
+        for ci, box_c in enumerate(boxes_actuales):
+            for pid, box_p in self._prev_boxes.items():
+                iou = _calcular_iou(box_c, box_p)
+                if iou >= IOU_MIN_MATCH:
+                    pairs.append((iou, ci, pid))
+
+        pairs.sort(reverse=True)
+        for _, ci, pid in pairs:
+            if ci in used_curr or pid in used_prev:
+                continue
+            matched[ci] = pid
+            used_curr.add(ci)
+            used_prev.add(pid)
+
+        for ci in range(len(boxes_actuales)):
+            if ci not in matched:
+                matched[ci] = self._next_id
+                self._personas[self._next_id] = PersonState(boxes_actuales[ci])
+                self._next_id += 1
+
+        new_prev = {}
+        active_ids = set()
+        for ci, pid in matched.items():
+            new_prev[pid] = boxes_actuales[ci]
+            active_ids.add(pid)
+
+        for pid in list(self._personas):
+            if pid not in active_ids:
+                del self._personas[pid]
+
+        self._prev_boxes = new_prev
+        return matched
+
+    def get_state(self, pid):
+        return self._personas[pid]
+
+
+# ── Main ──
 
 def main():
     print(f"Abriendo fuente de video: {FUENTE_VIDEO}")
@@ -207,6 +379,8 @@ def main():
     print("Presiona 'q' para salir.")
     print()
 
+    tracker = PersonTracker()
+
     with mp_pose.Pose(
         min_detection_confidence=0.5,
         min_tracking_confidence=0.5
@@ -221,107 +395,118 @@ def main():
                     print("ERROR leyendo frame. Se desconecto la camara?")
                 break
 
+            now = time.monotonic()
             resultados = model(frame, verbose=False)
-            personas_en_frame: set[int] = set()
+
+            current_boxes = []
+            detections = []
 
             for resultado in resultados:
                 if resultado.boxes is None or len(resultado.boxes) == 0:
                     continue
-
-                for idx_persona, (bbox, clase, conf) in enumerate(zip(
+                for bbox, clase, conf in zip(
                     resultado.boxes.xyxy,
                     resultado.boxes.cls,
-                    resultado.boxes.conf
-                )):
+                    resultado.boxes.conf,
+                ):
                     if int(clase) != 0:
                         continue
-
                     x1, y1, x2, y2 = map(int, bbox)
-                    ancho_box = x2 - x1
-                    alto_box = y2 - y1
-
-                    if alto_box < MIN_ALTO_BBOX or ancho_box < 20:
+                    if (y2 - y1) < MIN_ALTO_BBOX or (x2 - x1) < 20:
                         continue
+                    current_boxes.append((x1, y1, x2, y2))
+                    detections.append(float(conf))
 
-                    personas_en_frame.add(idx_persona)
+            matched = tracker.match(current_boxes)
+            hay_alerta = False
+            hay_critica = False
 
-                    y1c = max(0, y1)
-                    y2c = min(frame.shape[0], y2)
-                    x1c = max(0, x1)
-                    x2c = min(frame.shape[1], x2)
-                    persona = frame[y1c:y2c, x1c:x2c]
+            for ci, pid in matched.items():
+                x1, y1, x2, y2 = current_boxes[ci]
+                conf = detections[ci]
+                ancho_box = x2 - x1
+                alto_box = y2 - y1
 
-                    if persona.size == 0:
-                        continue
+                y1c = max(0, y1)
+                y2c = min(frame.shape[0], y2)
+                x1c = max(0, x1)
+                x2c = min(frame.shape[1], x2)
+                persona = frame[y1c:y2c, x1c:x2c]
 
-                    persona_rgb = cv2.cvtColor(persona, cv2.COLOR_BGR2RGB)
+                if persona.size == 0:
+                    continue
 
-                    try:
-                        pose_result = pose.process(persona_rgb)
-                    except Exception as e:
-                        print(f"Error en MediaPipe: {e}")
-                        continue
+                persona_rgb = cv2.cvtColor(persona, cv2.COLOR_BGR2RGB)
 
-                    if not pose_result.pose_landmarks:
-                        cv2.rectangle(frame, (x1, y1), (x2, y2), (128, 128, 128), 1)
-                        continue
+                try:
+                    pose_result = pose.process(persona_rgb)
+                except Exception:
+                    continue
 
-                    lm = pose_result.pose_landmarks.landmark
+                if not pose_result.pose_landmarks:
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (128, 128, 128), 1)
+                    continue
 
-                    if not torso_visible(lm):
-                        cv2.rectangle(frame, (x1, y1), (x2, y2), (128, 128, 128), 1)
-                        continue
+                lm = pose_result.pose_landmarks.landmark
 
-                    if not pose_result.pose_world_landmarks:
-                        continue
+                if not torso_visible(lm):
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (128, 128, 128), 1)
+                    continue
 
-                    wl = pose_result.pose_world_landmarks.landmark
-                    h_p, w_p = persona.shape[:2]
+                if not pose_result.pose_world_landmarks:
+                    continue
 
-                    try:
-                        score, dbg = calcular_score_caida(
-                            lm, wl, w_p, h_p, alto_box, ancho_box
-                        )
-                    except (IndexError, AttributeError):
-                        continue
+                wl = pose_result.pose_world_landmarks.landmark
+                h_p, w_p = persona.shape[:2]
 
-                    estado, color = clasificar_por_score(score)
-
-                    if idx_persona not in historiales:
-                        historiales[idx_persona] = deque(maxlen=FRAMES_CONFIRMAR)
-                    historiales[idx_persona].append(estado)
-
-                    hist = historiales[idx_persona]
-                    caida_confirmada = (
-                        len(hist) == FRAMES_CONFIRMAR
-                        and all(e in ("CAYENDO", "CAIDO") for e in hist)
+                try:
+                    score, dbg = calcular_score_caida(
+                        lm, wl, w_p, h_p, alto_box, ancho_box
                     )
+                except (IndexError, AttributeError):
+                    continue
 
-                    if MOSTRAR_LANDMARKS:
-                        mp_drawing.draw_landmarks(
-                            persona, pose_result.pose_landmarks,
-                            mp_pose.POSE_CONNECTIONS
-                        )
-                        frame[y1c:y2c, x1c:x2c] = persona
+                ps = tracker.get_state(pid)
+                estado = ps.update(current_boxes[ci], score, now)
+                color = COLORES.get(estado, (200, 200, 200))
 
-                    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                if ps.caida_confirmada:
+                    hay_alerta = True
+                if ps.alerta_critica:
+                    hay_critica = True
 
-                    t3 = f"{dbg['torso3d']:.0f}"
-                    lg = f"{dbg['piernas']:.2f}" if dbg['piernas'] is not None else "-"
-                    label = f"{estado} T3D:{t3} LR:{lg} S:{score:.0%}"
-                    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 2)
-                    cv2.rectangle(frame, (x1, y1 - th - 10), (x1 + tw, y1), color, -1)
-                    cv2.putText(frame, label, (x1, y1 - 5),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
+                if MOSTRAR_LANDMARKS:
+                    mp_drawing.draw_landmarks(
+                        persona, pose_result.pose_landmarks,
+                        mp_pose.POSE_CONNECTIONS
+                    )
+                    frame[y1c:y2c, x1c:x2c] = persona
 
-                    if caida_confirmada:
-                        cv2.putText(frame, "!! CAIDA DETECTADA !!",
-                                    (50, 80), cv2.FONT_HERSHEY_SIMPLEX,
-                                    1.5, (0, 0, 255), 4)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
 
-            for k in list(historiales):
-                if k not in personas_en_frame:
-                    del historiales[k]
+                t3 = f"{dbg['torso3d']:.0f}"
+                cm = f"{dbg['compact']:.1f}" if dbg['compact'] is not None else "-"
+                label = f"{estado} T:{t3} C:{cm} S:{score:.0%}"
+                (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 2)
+                cv2.rectangle(frame, (x1, y1 - th - 10), (x1 + tw, y1), color, -1)
+                cv2.putText(frame, label, (x1, y1 - 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
+
+                if ps.alerta_critica:
+                    secs = f"{ps.tiempo_en_suelo:.0f}s"
+                    cv2.putText(frame, secs, (x1, y2 + 20),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+
+            if hay_critica:
+                blink = int(now * 4) % 2 == 0
+                if blink:
+                    cv2.putText(frame, "!! EMERGENCIA — PERSONA EN EL SUELO !!",
+                                (30, 80), cv2.FONT_HERSHEY_SIMPLEX,
+                                1.2, (0, 0, 255), 4)
+            elif hay_alerta:
+                cv2.putText(frame, "!! CAIDA DETECTADA !!",
+                            (50, 80), cv2.FONT_HERSHEY_SIMPLEX,
+                            1.2, (0, 0, 255), 3)
 
             cv2.putText(frame, "UKUCHA Fall Detector | 'q' para salir",
                         (10, frame.shape[0] - 10),
