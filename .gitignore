@@ -27,6 +27,9 @@ Thumbs.db
 # Mediapipe reference repo (submodule/clone)
 Mediapipe-Fall-Detector/
 
+# Evidencia de detecciones (fotos/CSV generados en runtime, no versionar)
+outputs/
+
 # Environment
 .env
 .env.local

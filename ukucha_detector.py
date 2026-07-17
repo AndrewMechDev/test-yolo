@@ -19,17 +19,66 @@ Uso:
 Salir: 'q'.
 """
 import argparse
+import csv
+import queue
 import threading
 import time
+from datetime import datetime
 from math import hypot
+from pathlib import Path
 
 import cv2
+import requests
 
 from detectors.fall_detector import FallDetector
 from detectors.epp_detector import EppDetector, CONF_VICTIM_DEFAULT, CONF_EPP_DEFAULT
 from detectors.rescue_detector import RescueDetector, CONF_ENV_DEFAULT
 
 COL_ROUTE = (0, 255, 255)
+
+# Evidencia de victimas confirmadas (snapshot + registro CSV)
+DET_DIR = Path(__file__).resolve().parent / "outputs" / "detections"
+CONFIRM_FRAMES = 3  # frames que una victima debe persistir para registrarse
+
+
+class ServerNotifier:
+    """
+    Envia eventos de deteccion a server.py (POST /api/deteccion) sin
+    bloquear el loop de video. Corre en un hilo daemon aparte con una cola
+    acotada (maxsize=20): si el server esta caido, lento, o no esta
+    corriendo, los eventos simplemente se descartan — NUNCA se traba ni
+    se propaga una excepcion hacia el loop principal de captura/deteccion.
+    Deshabilitado por defecto (opt-in via --server-url).
+    """
+
+    def __init__(self, base_url, timeout=1.5):
+        self.enabled = bool(base_url)
+        self.timeout = timeout
+        self._warned = False
+        if self.enabled:
+            self.url = f"{base_url.rstrip('/')}/api/deteccion"
+            self._q = queue.Queue(maxsize=20)
+            self._thread = threading.Thread(target=self._worker, daemon=True)
+            self._thread.start()
+
+    def send(self, event: dict):
+        if not self.enabled:
+            return
+        try:
+            self._q.put_nowait(event)
+        except queue.Full:
+            pass  # server lento: se descarta el evento, no se acumula lag
+
+    def _worker(self):
+        while True:
+            event = self._q.get()
+            try:
+                requests.post(self.url, json=event, timeout=self.timeout)
+            except requests.exceptions.RequestException as e:
+                if not self._warned:
+                    print(f"[server] No se pudo enviar evento a {self.url}: {e}")
+                    print("[server] (¿server.py no esta corriendo? se silencian avisos futuros)")
+                    self._warned = True
 
 
 class WebcamStream:
@@ -120,10 +169,23 @@ def main():
     parser.add_argument("--no-fall", action="store_true", help="desactivar capa de caidas")
     parser.add_argument("--no-epp", action="store_true", help="desactivar capa de EPP")
     parser.add_argument("--no-rescue", action="store_true", help="desactivar capa de entorno/escombros")
+    parser.add_argument("--server-url", type=str, default=None,
+                        help="URL base de server.py (ej: http://localhost:8000) para enviar "
+                             "eventos de deteccion. Si se omite, no se envia nada (default).")
     args = parser.parse_args()
 
     device = pick_device()
     print(f"Dispositivo: {'cuda:0' if device == 0 else device}")
+
+    notifier = ServerNotifier(args.server_url)
+    if notifier.enabled:
+        print(f"Eventos de deteccion -> {notifier.url}")
+
+    DET_DIR.mkdir(parents=True, exist_ok=True)
+    csv_path = DET_DIR / "detections_log.csv"
+    if not csv_path.exists():
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow(["timestamp", "victim_id", "snapshot"])
 
     fall_detector = None if args.no_fall else FallDetector(device=device)
     epp_detector = None if args.no_epp else EppDetector(device=device)
@@ -140,8 +202,13 @@ def main():
     prev_time = time.time()
     frame_idx = 0
     last_env_result = None
+    victim_seen = {}    # track_id (EPP) -> frames consecutivos visto
+    logged_ids = set()  # track_id ya registrados con snapshot+CSV
+    prev_alerta_caida = False
+    prev_critica_caida = False
 
     print("\nListo. Presiona 'q' para salir.")
+    print(f"Evidencia -> {DET_DIR}")
 
     try:
         while True:
@@ -177,11 +244,25 @@ def main():
 
             # 2) Entorno/escombros (DRespNeT) — infiere sobre infer_frame,
             #    cada N frames (el mas costoso); fusiona sobre frame (canvas)
+            #
+            # IMPORTANTE: el overlay (plot) solo se dibuja en el MISMO frame
+            # donde se acaba de recalcular. Si se reusaran las cajas de
+            # last_env_result sobre el frame actual en frames "salteados",
+            # quedarian dibujadas en la posicion de hace N frames — si la
+            # camara o la escena se movio, se ve una caja de "escombro" o
+            # "acceso" en un lugar donde ya no hay nada, engañoso para un
+            # sistema de seguridad. Las posiciones (accesses/n_env) para la
+            # logica de ruta de rescate SI se reusan entre recalculos (el
+            # entorno fisico no cambia tan rapido), solo el DIBUJO no.
             if rescue_detector is not None:
-                if args.env_every <= 1 or frame_idx % args.env_every == 0 or last_env_result is None:
+                recompute_env = (args.env_every <= 1
+                                 or frame_idx % args.env_every == 0
+                                 or last_env_result is None)
+                if recompute_env:
                     last_env_result = rescue_detector.process(infer_frame, conf_env=args.conf_env)
+                    if last_env_result is not None:
+                        frame[:] = last_env_result.plot(img=frame)
                 if last_env_result is not None:
-                    frame[:] = last_env_result.plot(img=frame)
                     accesses = rescue_detector.extract_access(last_env_result, conf_env=args.conf_env)
                     n_env = rescue_detector.count_detections(last_env_result)
 
@@ -200,13 +281,41 @@ def main():
             if victims and accesses:
                 n_routes = link_victims_access(frame, victims, accesses, args.route_frac * diag)
 
+            # EVIDENCIA: confirmar y registrar victimas nuevas (requiere track_id
+            # del EPP detector; victimas sin id estable -detecciones sueltas de
+            # una sola vez- no se confirman para evitar falsos positivos)
+            for tid, _ in victims:
+                if tid is None:
+                    continue
+                victim_seen[tid] = victim_seen.get(tid, 0) + 1
+                if victim_seen[tid] == CONFIRM_FRAMES and tid not in logged_ids:
+                    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    snap = DET_DIR / f"victima_{tid}_{ts}.jpg"
+                    cv2.imwrite(str(snap), frame)
+                    with open(csv_path, "a", newline="", encoding="utf-8") as f:
+                        csv.writer(f).writerow([ts, tid, snap.name])
+                    logged_ids.add(tid)
+                    print(f"[EVIDENCIA] Victima #{tid} confirmada -> {snap.name}")
+                    notifier.send({"tipo": "victima_confirmada", "victim_id": tid,
+                                   "snapshot": snap.name})
+
+            # Notificar al server SOLO en transiciones (borde de subida), no
+            # cada frame — evita spam si el estado se mantiene por segundos
+            if hay_critica_caida and not prev_critica_caida:
+                notifier.send({"tipo": "caida_critica",
+                               "detalle": "persona en el suelo por tiempo prolongado"})
+            elif hay_alerta_caida and not prev_alerta_caida:
+                notifier.send({"tipo": "caida_detectada"})
+            prev_alerta_caida, prev_critica_caida = hay_alerta_caida, hay_critica_caida
+
             # HUD
             now_wall = time.time()
             fps = 1.0 / max(now_wall - prev_time, 1e-6)
             prev_time = now_wall
             banner(frame, f"FPS: {fps:.1f}", 28, (0, 255, 0))
             if epp_detector is not None:
-                banner(frame, f"VICTIMAS: {len(victims)}  RESCATISTAS: {n_rescuer}  EPP: {n_epp}",
+                banner(frame, f"VICTIMAS: {len(victims)} (unicas conf.: {len(logged_ids)})  "
+                              f"RESCATISTAS: {n_rescuer}  EPP: {n_epp}",
                        56, (0, 0, 255) if victims else (200, 200, 200))
             if rescue_detector is not None:
                 banner(frame, f"ENTORNO: {n_env}  RUTAS: {n_routes}", 84,
