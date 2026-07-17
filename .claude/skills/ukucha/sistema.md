@@ -45,38 +45,39 @@ Skill: `ukucha/fall-detector.md`
 Detecta caidas en tiempo real via webcam usando YOLOv8 + MediaPipe Pose.
 Sistema de 5 senales ponderadas, maquina de 5 estados, tracking IoU.
 
-### 2. EPP Detector (PENDIENTE)
+### 2. EPP Detector (IMPLEMENTADO)
 
 Skill: `ukucha/epp-detector.md`
+Modulo: `detectors/epp_detector.py`
 
-Detecta Equipos de Proteccion Personal faltantes:
-- Casco de seguridad
-- Chaleco reflectante
-- Botas de seguridad
-- Gafas/proteccion ocular
-- Guantes
-- Arnes (zona de altura)
+Detecta Equipo de Proteccion Personal y clasifica personas como
+VICTIMA (sin EPP) o RESCATISTA (con EPP fuerte encima).
 
-Enfoque recomendado:
-- YOLOv8 entrenado con dataset custom de EPPs mineros
-- Datasets publicos: Safety Helmet Detection (Roboflow), PPE Detection Dataset
-- Entrenamiento con transfer learning desde yolov8n.pt
-- Deteccion por zona del cuerpo: casco (cabeza), chaleco (torso), botas (pies)
+- Modelo: `models/epp_yolo8m.pt` (YOLOv8m, SH17, 17 clases)
+- Tracking: ByteTrack (IDs estables entre frames)
+- Umbral por categoria: bajo para personas (recall), alto para EPP (precision)
 
-### 3. Rescue Detector (PENDIENTE)
+### 3. Rescue Detector (IMPLEMENTADO)
 
 Skill: `ukucha/rescue-detector.md`
+Modulo: `detectors/rescue_detector.py`
 
-Detecta personas atrapadas bajo escombros o en situaciones de emergencia:
-- Deteccion de partes del cuerpo parcialmente visibles
-- Deteccion de movimiento sutil en escombros
-- Analisis termico (si hay camara termica)
-- Deteccion de audio (gritos, golpes) via INMP441
+Detecta entorno de rescate: escombros, niveles de debris, y accesos
+transitables/bloqueados (puertas/ventanas).
 
-Enfoque recomendado:
-- YOLOv8 con dataset de rescate/desastres
-- Segmentacion semantica para distinguir persona vs escombro
-- Fusion con sensor de distancia TOF para mapeo 3D
+- Modelo: `models/drespnet_best.pt` (YOLOv8s-seg fine-tuneado en DRespNeT, 11 clases)
+- Segmentacion (mascaras), no solo bounding boxes
+- **Caveat conocido**: entrenado con imagenes AEREAS (dron). Con camara
+  terrestre hay domain shift — menos confiable que en el paper original
+  (Box mAP@50 ~= 0.30, Mask mAP@50 ~= 0.31 en test)
+
+### 4. Pipeline Unificado (IMPLEMENTADO)
+
+Modulo: `ukucha_detector.py` — orquesta los 3 detectores sobre una sola
+camara: caidas + EPP corren cada frame, DRespNeT (el mas costoso, con
+segmentacion) corre cada N frames configurable (`--env-every`).
+Fusiona ademas una "ruta de rescate": linea desde cada victima detectada
+al acceso transitable mas cercano (si estan a distancia razonable).
 
 ## Stack de Software
 
@@ -84,11 +85,12 @@ Enfoque recomendado:
 
 ```
 Python 3.12 (venv local)
-ultralytics==8.2.81      # YOLOv8
-mediapipe==0.10.14       # Pose estimation
+ultralytics==8.2.81           # YOLOv8
+mediapipe==0.10.14            # Pose estimation
 opencv-contrib-python==4.11.0.86
-fastapi==0.139.2         # API server
-torch==2.13.0            # Backend ML
+fastapi==0.139.2              # API server
+torch==2.6.0+cu124            # Backend ML — CUDA 12.4 (RTX 4050)
+lap==0.5.13                   # ByteTrack (tracking del EPP detector)
 numpy==1.26.4
 ```
 
