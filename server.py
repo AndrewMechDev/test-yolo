@@ -22,6 +22,7 @@ app.add_middleware(
 # Almacenamiento en memoria (suficiente para el hackathon)
 telemetria = deque(maxlen=100)
 alertas = deque(maxlen=50)
+detecciones = deque(maxlen=100)
 clientes_ws: list[WebSocket] = []
 
 # Límites D.S. 024-2016-EM (minería peruana)
@@ -85,6 +86,33 @@ async def post_telemetria(data: dict):
             clientes_ws.remove(ws)
 
     return {"ok": True, "riesgo": riesgo}
+
+
+@app.get("/api/detecciones")
+async def get_detecciones():
+    return list(detecciones)
+
+
+@app.post("/api/deteccion")
+async def post_deteccion(data: dict):
+    """Los detectores de vision (ukucha_detector.py) envian eventos aqui.
+    Ejemplo:
+    {"tipo": "caida_detectada"|"caida_critica"|"victima_confirmada", ...}
+    """
+    data["ts"] = datetime.now().isoformat()
+    detecciones.append(data)
+
+    for ws in clientes_ws.copy():
+        if ws.client_state != WebSocketState.CONNECTED:
+            clientes_ws.remove(ws)
+            continue
+        try:
+            await ws.send_json({"canal": "deteccion", **data})
+        except (WebSocketDisconnect, RuntimeError, ConnectionResetError) as e:
+            print(f"[WS] No se pudo enviar a un cliente, se remueve: {e}")
+            clientes_ws.remove(ws)
+
+    return {"ok": True}
 
 
 @app.post("/api/frame")
