@@ -1,0 +1,236 @@
+"""
+ukucha_detector.py — Pipeline unificado UKUCHA: 1 camara, 3 detectores.
+
+Combina en un solo frame:
+  1. FallDetector   (detectors/fall_detector.py)  — caidas / posturas (YOLOv8n + MediaPipe Pose)
+  2. EppDetector     (detectors/epp_detector.py)   — EPP + victima/rescatista (yolo8m.pt, SH17)
+  3. RescueDetector  (detectors/rescue_detector.py) — entorno/escombros/accesos (DRespNeT best.pt)
+
+Cada detector es independiente y standalone (ver su propio __main__).
+Este archivo es la capa de orquestacion + fusion (ruta de rescate
+victima -> acceso transitable mas cercano).
+
+Optimizacion de costo GPU: DRespNeT (segmentacion, el mas caro) se corre
+cada --env-every frames; fall + EPP corren cada frame.
+
+Uso:
+    venv\\Scripts\\python.exe ukucha_detector.py
+    venv\\Scripts\\python.exe ukucha_detector.py --cam 1 --env-every 3
+Salir: 'q'.
+"""
+import argparse
+import threading
+import time
+from math import hypot
+
+import cv2
+
+from detectors.fall_detector import FallDetector
+from detectors.epp_detector import EppDetector, CONF_VICTIM_DEFAULT, CONF_EPP_DEFAULT
+from detectors.rescue_detector import RescueDetector, CONF_ENV_DEFAULT
+
+COL_ROUTE = (0, 255, 255)
+
+
+class WebcamStream:
+    """Captura en hilo aparte para eliminar el lag."""
+
+    def __init__(self, src=0):
+        self.cap = cv2.VideoCapture(src)
+        if not self.cap.isOpened():
+            print(f"Error: No se pudo acceder a la camara con indice: {src}")
+            self.running = False
+            return
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        self.ret, self.frame = self.cap.read()
+        self.running = True
+        self.thread = threading.Thread(target=self.update, args=())
+        self.thread.daemon = True
+        self.thread.start()
+
+    def update(self):
+        while self.running:
+            ret, frame = self.cap.read()
+            if ret:
+                self.ret = ret
+                self.frame = frame
+            time.sleep(0.005)
+
+    def read(self):
+        if self.frame is None:
+            return False, None
+        return self.ret, self.frame.copy()
+
+    def stop(self):
+        self.running = False
+        self.cap.release()
+
+
+def pick_device():
+    try:
+        import torch
+        return 0 if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+def _center(xyxy):
+    x1, y1, x2, y2 = xyxy
+    return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+
+
+def link_victims_access(frame, victims, accesses, max_dist):
+    """Dibuja la ruta de rescate desde cada victima al acceso transitable mas cercano."""
+    n_links = 0
+    for _, vbox in victims:
+        vc = _center(vbox)
+        best, best_d = None, 1e12
+        for _, abox in accesses:
+            d = hypot(vc[0] - _center(abox)[0], vc[1] - _center(abox)[1])
+            if d < best_d:
+                best_d, best = d, abox
+        if best is not None and best_d <= max_dist:
+            ac = _center(best)
+            cv2.line(frame, (int(vc[0]), int(vc[1])), (int(ac[0]), int(ac[1])), COL_ROUTE, 2)
+            cv2.putText(frame, "RUTA DE RESCATE",
+                        (int((vc[0] + ac[0]) / 2) - 60, int((vc[1] + ac[1]) / 2)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, COL_ROUTE, 2)
+            n_links += 1
+    return n_links
+
+
+def banner(frame, text, y, color=(255, 255, 255)):
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+    cv2.rectangle(frame, (5, y - th - 6), (15 + tw, y + 4), (0, 0, 0), -1)
+    cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cam", type=int, default=0)
+    parser.add_argument("--conf-victim", type=float, default=CONF_VICTIM_DEFAULT)
+    parser.add_argument("--conf-epp", type=float, default=CONF_EPP_DEFAULT)
+    parser.add_argument("--conf-env", type=float, default=CONF_ENV_DEFAULT)
+    parser.add_argument("--env-every", type=int, default=5,
+                        help="correr DRespNeT 1 de cada N frames (mas alto = mas FPS)")
+    parser.add_argument("--route-frac", type=float, default=0.35,
+                        help="distancia max victima-acceso, como fraccion de la diagonal")
+    parser.add_argument("--show-all-epp", action="store_true")
+    parser.add_argument("--no-fall", action="store_true", help="desactivar capa de caidas")
+    parser.add_argument("--no-epp", action="store_true", help="desactivar capa de EPP")
+    parser.add_argument("--no-rescue", action="store_true", help="desactivar capa de entorno/escombros")
+    args = parser.parse_args()
+
+    device = pick_device()
+    print(f"Dispositivo: {'cuda:0' if device == 0 else device}")
+
+    fall_detector = None if args.no_fall else FallDetector(device=device)
+    epp_detector = None if args.no_epp else EppDetector(device=device)
+    rescue_detector = None if args.no_rescue else RescueDetector(device=device)
+
+    cam = WebcamStream(src=args.cam)
+    if not cam.running:
+        return
+
+    window_name = "UKUCHA — Deteccion Integral (caidas + EPP + rescate)"
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(window_name, 1280, 720)
+
+    prev_time = time.time()
+    frame_idx = 0
+    last_env_result = None
+
+    print("\nListo. Presiona 'q' para salir.")
+
+    try:
+        while True:
+            ret, frame = cam.read()
+            if not ret or frame is None:
+                continue
+            frame_idx += 1
+            h, w = frame.shape[:2]
+            diag = hypot(w, h)
+            now = time.monotonic()
+
+            hay_alerta_caida = False
+            hay_critica_caida = False
+            victims, n_rescuer, n_epp = [], 0, 0
+            accesses = []
+            n_env = 0
+
+            # 1) Caidas — sobre el frame original, antes de anotar otras capas
+            if fall_detector is not None:
+                info_fall = fall_detector.process(frame, now, mostrar_landmarks=True, device=device)
+                hay_alerta_caida = info_fall["hay_alerta"]
+                hay_critica_caida = info_fall["hay_critica"]
+
+            # 2) Entorno/escombros (DRespNeT) — cada N frames, el mas costoso
+            if rescue_detector is not None:
+                if args.env_every <= 1 or frame_idx % args.env_every == 0 or last_env_result is None:
+                    last_env_result = rescue_detector.process(frame, conf_env=args.conf_env)
+                if last_env_result is not None:
+                    # Fusiona las mascaras/cajas de entorno sobre el frame ya anotado
+                    env_annotated = last_env_result.plot(img=frame)
+                    frame[:] = env_annotated
+                    accesses = rescue_detector.extract_access(last_env_result, conf_env=args.conf_env)
+                    n_env = rescue_detector.count_detections(last_env_result)
+
+            # 3) EPP + victima/rescatista (yolo8m, tracking)
+            if epp_detector is not None:
+                info_epp = epp_detector.process(
+                    frame, conf_victim=args.conf_victim, conf_epp=args.conf_epp,
+                    show_all_epp=args.show_all_epp,
+                )
+                victims = info_epp["victims"]
+                n_rescuer = info_epp["n_rescuer"]
+                n_epp = info_epp["n_epp"]
+
+            # Fusion: ruta de rescate victima -> acceso transitable
+            n_routes = 0
+            if victims and accesses:
+                n_routes = link_victims_access(frame, victims, accesses, args.route_frac * diag)
+
+            # HUD
+            now_wall = time.time()
+            fps = 1.0 / max(now_wall - prev_time, 1e-6)
+            prev_time = now_wall
+            banner(frame, f"FPS: {fps:.1f}", 28, (0, 255, 0))
+            if epp_detector is not None:
+                banner(frame, f"VICTIMAS: {len(victims)}  RESCATISTAS: {n_rescuer}  EPP: {n_epp}",
+                       56, (0, 0, 255) if victims else (200, 200, 200))
+            if rescue_detector is not None:
+                banner(frame, f"ENTORNO: {n_env}  RUTAS: {n_routes}", 84,
+                       COL_ROUTE if n_routes else (200, 200, 200))
+
+            if hay_critica_caida:
+                blink = int(now * 4) % 2 == 0
+                if blink:
+                    cv2.putText(frame, "!! EMERGENCIA !!", (30, h - 90),
+                                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
+                    cv2.putText(frame, "PERSONA EN EL SUELO", (30, h - 55),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+            elif hay_alerta_caida:
+                cv2.putText(frame, "!! CAIDA DETECTADA !!", (30, h - 60),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 3)
+
+            cv2.putText(frame, "UKUCHA | 'q' salir", (10, h - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+
+            cv2.imshow(window_name, frame)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+
+    except KeyboardInterrupt:
+        print("\nInterrumpido manualmente.")
+    finally:
+        print("Liberando recursos...")
+        cam.stop()
+        if fall_detector is not None:
+            fall_detector.close()
+        cv2.destroyAllWindows()
+        print("Finalizado.")
+
+
+if __name__ == "__main__":
+    main()
