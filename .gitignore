@@ -21,8 +21,10 @@ env/
 .DS_Store
 Thumbs.db
 
-# YOLO weights (large binary)
-*.pt
+# YOLO weights (large binary) -- temporalmente destildado: se necesitan
+# versionados para armar otro repo con los modelos preentrenados. Volver a
+# activar (*.pt) cuando ya no haga falta.
+# *.pt
 
 # Mediapipe reference repo (submodule/clone)
 Mediapipe-Fall-Detector/
