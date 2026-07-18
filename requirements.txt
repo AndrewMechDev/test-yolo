@@ -40,6 +40,13 @@ mpmath==1.3.0
 multidict==6.7.1
 networkx==3.6.1
 numpy==1.26.4
+# opencv-contrib-python (NO opencv-python): ver commit 756e08b. ultralytics
+# declara opencv-python como dependencia en su metadata, asi que `pip check`
+# marca "missing" -- es esperado e intencional. NO agregar opencv-python de
+# vuelta: instalar ambos paquetes a la vez pisa el modulo cv2 entre si
+# (mismo import path, versiones distintas) y fue la causa raiz que 756e08b
+# corrigio. opencv-contrib-python es superset y ya provee cv2 para todo el
+# proyecto (detectors/, backend/, mediapipe).
 opencv-contrib-python==4.11.0.86
 opt_einsum==3.4.0
 packaging==26.2

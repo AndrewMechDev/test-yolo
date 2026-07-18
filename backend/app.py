@@ -13,6 +13,13 @@ arranca en modo desarrollo completo: MockTransport + sin persistencia real):
     SUPABASE_URL / SUPABASE_KEY  si faltan, se usa NullPersistenceAdapter
         (loguea lo que se hubiera guardado, no persiste nada, el resto del
         backend funciona identico -- ver env.example para copiar a .env)
+
+NOTA: `app = create_app()` corre a nivel de modulo (carga los 3 modelos
+YOLO + MediaPipe + warm-up de CUDA como efecto secundario de importar este
+archivo), necesario para que `uvicorn backend.app:app` encuentre el objeto
+ASGI. Pensado para un solo proceso/worker (una GPU) -- NO usar
+`uvicorn --workers N>1` con este archivo: cada worker duplicaria los 3
+modelos en VRAM.
 """
 from __future__ import annotations
 
@@ -25,6 +32,7 @@ import cv2
 import numpy as np
 from dotenv import load_dotenv
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from backend.adapters.mock_transport import MockTransport
 from backend.adapters.null_adapter import NullPersistenceAdapter
@@ -194,6 +202,12 @@ def create_app() -> FastAPI:
             logger.info("Backend UKUCHA detenido")
 
     app = FastAPI(title="UKUCHA Backend v2", version="0.2.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.state.stream_clients = set()
     app.state.output_queue = asyncio.Queue(maxsize=4)
     app.state.command_service = command_service
