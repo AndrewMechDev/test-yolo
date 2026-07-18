@@ -1,0 +1,194 @@
+"""app.py — arma el backend UKUCHA completo: enlace serial full-duplex,
+reensamblado de frames, deteccion (caidas + EPP + escombros + fusion),
+telemetria con staleness, comandos con cmd_id/ack, expuesto via FastAPI
+(WebSocket + REST).
+
+Supabase (persistencia/auditoria, Fase 5) se integra despues sin tocar
+nada de este archivo: solo se agrega un consumidor mas de los mismos
+eventos (_on_packet / _on_detection_result), en linea con el diseño
+Ports & Adapters de todo el backend.
+
+Config por variable de entorno (todas opcionales, valores por defecto
+pensados para desarrollo sin hardware):
+    UKUCHA_USE_MOCK=1        usar MockTransport en vez del puerto serial real
+    UKUCHA_SERIAL_PORT=COM3  puerto real (ignorado si UKUCHA_USE_MOCK=1)
+    UKUCHA_BAUDRATE=115200
+    UKUCHA_ENV_EVERY=5       correr RescueDetector 1 de cada N frames
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager
+
+import cv2
+import numpy as np
+from fastapi import FastAPI
+
+from backend.adapters.mock_transport import MockTransport
+from backend.adapters.serial_transport import SerialTransport
+from backend.api.ws_commands import router as commands_router
+from backend.api.ws_stream import router as stream_router
+from backend.schemas.uplink import (
+    AudioSensorsPacket,
+    CmdAckPacket,
+    EnvActuationPacket,
+    FramePacket,
+    UplinkPacket,
+)
+from backend.services.command_service import CommandService
+from backend.services.detection_service import DetectionService
+from backend.services.detection_worker import DetectionWorker
+from backend.services.frame_reassembler import FrameReassembler
+from backend.services.output_builder import build_enriched_output
+from backend.services.serial_manager import SerialManager
+from backend.services.telemetry_store import TelemetryStore
+
+logger = logging.getLogger(__name__)
+
+USE_MOCK = os.environ.get("UKUCHA_USE_MOCK", "1") != "0"
+SERIAL_PORT = os.environ.get("UKUCHA_SERIAL_PORT", "COM3")
+BAUDRATE = int(os.environ.get("UKUCHA_BAUDRATE", "115200"))
+ENV_EVERY = int(os.environ.get("UKUCHA_ENV_EVERY", "5"))
+
+
+def _warmup(detection_service: DetectionService) -> None:
+    """Corre un frame dummy al arrancar para absorber el JIT de CUDA
+    (~5s medidos en Fase 3) antes de que llegue el primer frame real."""
+    dummy = np.zeros((120, 160, 3), dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", dummy)
+    if ok:
+        detection_service.process_jpeg(-1, buf.tobytes(), 0)
+        logger.info("Pipeline de deteccion precalentado")
+
+
+def _safe_put(q: "asyncio.Queue", item) -> None:
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        logger.warning(
+            "Cola de salida WS llena, se descarta frame_id=%s", getattr(item, "frame_id", "?")
+        )
+
+
+async def _broadcast_loop(app: FastAPI) -> None:
+    while True:
+        output = await app.state.output_queue.get()
+        payload = output.model_dump_json(by_alias=True)
+        for ws in list(app.state.stream_clients):
+            try:
+                await ws.send_text(payload)
+            except Exception:
+                app.state.stream_clients.discard(ws)
+
+
+def create_app() -> FastAPI:
+    telemetry_store = TelemetryStore()
+    detection_service = DetectionService(env_every=ENV_EVERY)
+    _warmup(detection_service)
+
+    def _on_detection_result(result: dict) -> None:
+        try:
+            output = build_enriched_output(result, telemetry_store)
+        except Exception:
+            logger.exception(
+                "build_enriched_output fallo para frame_id=%s", result.get("frame_id")
+            )
+            return
+        loop = getattr(app.state, "loop", None)
+        if loop is None:
+            return
+        loop.call_soon_threadsafe(_safe_put, app.state.output_queue, output)
+
+    detection_worker = DetectionWorker(detection_service, on_result=_on_detection_result)
+    reassembler = FrameReassembler(on_frame_complete=detection_worker.submit_frame)
+
+    # send_fn referencia serial_manager, definido mas abajo -- valido porque
+    # el lambda solo se ejecuta despues de que serial_manager ya exista
+    # (recien cuando el panel dispare un comando, tras el arranque completo).
+    command_service = CommandService(send_fn=lambda cmd: serial_manager.send_command(cmd))
+
+    def _on_packet(packet: UplinkPacket) -> None:
+        if isinstance(packet, FramePacket):
+            reassembler.add_chunk(packet)
+        elif isinstance(packet, AudioSensorsPacket):
+            telemetry_store.update_audio(packet)
+        elif isinstance(packet, EnvActuationPacket):
+            telemetry_store.update_env(packet)
+        elif isinstance(packet, CmdAckPacket):
+            command_service.on_ack(packet.cmd_id, packet.status)
+
+    transport = MockTransport() if USE_MOCK else SerialTransport(port=SERIAL_PORT, baudrate=BAUDRATE)
+    serial_manager = SerialManager(transport=transport, on_packet=_on_packet)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.loop = asyncio.get_running_loop()
+        reassembler.start()
+        detection_worker.start()
+        serial_manager.start()
+        broadcast_task = asyncio.create_task(_broadcast_loop(app))
+        logger.info(
+            "Backend UKUCHA arriba (fuente=%s)",
+            "MockTransport" if USE_MOCK else f"serial:{SERIAL_PORT}",
+        )
+        try:
+            yield
+        finally:
+            broadcast_task.cancel()
+            serial_manager.stop()
+            detection_worker.stop()
+            reassembler.stop()
+            detection_service.close()
+            logger.info("Backend UKUCHA detenido")
+
+    app = FastAPI(title="UKUCHA Backend v2", version="0.2.0", lifespan=lifespan)
+    app.state.stream_clients = set()
+    app.state.output_queue = asyncio.Queue(maxsize=4)
+    app.state.command_service = command_service
+
+    app.include_router(stream_router)
+    app.include_router(commands_router)
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    import json
+    import time as _time
+
+    from starlette.testclient import TestClient
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/stream") as stream_ws, \
+             client.websocket_connect("/ws/commands") as cmd_ws:
+
+            cmd_ws.send_json({"command": "set_leds", "params": {"pattern": "red_solid"}})
+            ack = cmd_ws.receive_json()
+            logger.info("Respuesta del canal de comandos: %s", ack)
+
+            logger.info("Esperando frames enriquecidos por /ws/stream...")
+            received = 0
+            deadline = _time.monotonic() + 10.0
+            while received < 3 and _time.monotonic() < deadline:
+                msg = stream_ws.receive_text()
+                data = json.loads(msg)
+                logger.info(
+                    "Frame %s: detections=%d fall.hay_alerta=%s audio.stale=%s env.stale=%s",
+                    data["frame_id"], len(data["detections"]),
+                    data["fall"]["hay_alerta"], data["audio"]["stale"], data["env"]["stale"],
+                )
+                received += 1
+
+            if received == 0:
+                logger.error("No se recibio ningun frame por /ws/stream")
+            else:
+                logger.info("Fase 4 verificada: %d frames recibidos por WebSocket", received)
