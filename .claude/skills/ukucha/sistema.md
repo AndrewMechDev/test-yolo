@@ -62,6 +62,13 @@ ukucha-fall-detector/
 │   ├── fall_detector.py        # Clase FallDetector (reusable)
 │   ├── epp_detector.py         # Clase EppDetector (reusable)
 │   └── rescue_detector.py      # Clase RescueDetector (reusable)
+├── backend/                    # Pipeline serial+deteccion+WS+Supabase (hardware ESP32)
+│   ├── schemas/                 # Modelos de datos (frames, eventos, telemetria)
+│   ├── ports/                   # Interfaces (Ports & Adapters)
+│   ├── adapters/                # Implementaciones (serial, Supabase, mock)
+│   ├── services/                # Logica de orquestacion
+│   ├── api/                     # Rutas WebSocket/HTTP
+│   └── app.py                   # Entry point del backend -- ver ukucha/backend-conexion.md
 ├── models/
 │   ├── yolov8n.pt              # Personas (COCO, descarga automatica)
 │   ├── epp_yolo8m.pt           # EPP 17 clases SH17
@@ -69,6 +76,24 @@ ukucha-fall-detector/
 ├── outputs/detections/         # Snapshots + CSV de victimas confirmadas
 └── .claude/skills/ukucha/      # Estos skills
 ```
+
+## Dos Fuentes de Frames para el Pipeline de Deteccion
+
+Existen dos formas de alimentar el pipeline de deteccion (FallDetector,
+EppDetector, RescueDetector + fusion `classify_rubble_victims()` etc. de
+`ukucha_detector.py`):
+
+1. **Webcam standalone** — `ukucha_detector.py` / `webcam_fall.py` leen
+   directamente de una camara local via `WebcamStream` (OpenCV). Sigue
+   funcionando de forma independiente, sin depender de `backend/`.
+2. **Cadena de hardware ESP32** — `backend/` obtiene frames de una cadena de
+   4 nodos (ESP32-CAM + 3x ESP32-S3) via enlace serial, y alimenta la MISMA
+   capa de deteccion y fusion que el modo webcam. Solo cambia la FUENTE del
+   frame; los detectores y la logica de clasificacion de escenarios son
+   compartidos entre ambos modos.
+
+Detalle completo de `backend/` (arquitectura Ports & Adapters, threading,
+rutas WebSocket, persistencia Supabase, etc.): ver `ukucha/backend-conexion.md`.
 
 ## Constantes de Color (BGR) — ukucha_detector.py
 
@@ -434,6 +459,19 @@ fastapi==0.139.2              # API server
 torch==2.6.0+cu124            # CUDA 12.4 (RTX 4050 Laptop, 6GB VRAM)
 lap==0.5.13                   # ByteTrack tracking
 numpy==1.26.4                 # Pinneado (ultralytics <2.0.0 requiere <2.x)
+
+# Dependencias nuevas por backend/ (ver ukucha/backend-conexion.md)
+pyserial==3.5                 # Enlace serial con la cadena de nodos ESP32
+supabase==2.31.0              # Persistencia (+ postgrest, realtime, storage3,
+postgrest==2.31.0             #   supabase-auth, supabase-functions como
+realtime==2.31.0              #   dependencias transitivas, mismas versiones)
+storage3==2.31.0
+supabase-auth==2.31.0
+supabase-functions==2.31.0
+httpx2==2.7.0                 # Requeridos por starlette.testclient (smoke
+httpcore2==2.7.0              #   tests del backend), coexisten con httpx/
+truststore==0.10.4            #   httpcore normales sin pisarlos
+python-dotenv==1.2.2          # Carga de config desde .env
 ```
 
 VRAM estimada: yolov8n ~6MB + yolo8m ~100MB + yolov8s-seg ~45MB + MediaPipe CPU = ~200MB total.
@@ -490,3 +528,7 @@ GET  /api/detecciones  → historial de detecciones
 - Cada detector = modulo standalone + clase reusable
 - Separar infer_frame (limpio, inferencia) de canvas (anotaciones)
 - Pesos del modelo en `models/`, listados en `.gitignore`
+
+## Ver Tambien
+
+- `ukucha/backend-conexion.md` — pipeline `backend/` (serial ESP32 + WS + Supabase)
