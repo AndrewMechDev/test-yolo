@@ -33,3 +33,6 @@ outputs/
 # Environment
 .env
 .env.local
+
+# Agent tooling scratch
+.atl/
