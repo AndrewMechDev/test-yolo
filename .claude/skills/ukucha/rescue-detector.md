@@ -1,107 +1,151 @@
-# Skill: UKUCHA Rescue Detector — Entorno de Escombros y Accesos
+# Skill: UKUCHA Rescue Detector — Entorno de Escombros, Civiles y Accesos
 
 ## Objetivo
 
-Detectar el entorno de una zona de desastre/rescate: nivel de escombros
-(rubble/debris) y accesos transitables o bloqueados (puertas/ventanas).
-Se usa en conjunto con el EPP detector para trazar una "ruta de rescate"
-desde cada victima hacia el acceso seguro mas cercano.
+Detectar el entorno de una zona de desastre/rescate usando las 11 clases del
+modelo DRespNeT: escombros (rubble/debris 4 niveles), civiles visibles,
+equipo de rescate, y accesos transitables/bloqueados (puertas/ventanas).
 
-Este documento permite regenerar `detectors/rescue_detector.py` desde
-cero si el archivo se pierde, sin ver el codigo original.
+Se integra con el EPP detector via fusion cruzada en el orquestador para
+clasificar personas bajo escombros, victimas en zonas de riesgo, y accesos
+bloqueados.
+
+Este documento permite regenerar `detectors/rescue_detector.py` desde cero.
 
 ## Modelo
 
-- Pesos: `models/drespnet_best.pt` (YOLOv8s-seg, segmentacion — no solo
-  bounding boxes)
-- Base: fine-tuning de `yolov8s-seg.pt` sobre DRespNeT filtrado a 11
-  clases, entrenado por el equipo (Anderbstz/data) fuera de este repo
-- Dataset origen: DRespNeT (Cranfield University, CC BY 4.0),
-  https://arxiv.org/abs/2508.16016 — **imagenes AEREAS (dron/UAV)**
+- Pesos: `models/drespnet_best.pt` (YOLOv8s-seg, segmentacion con mascaras)
+- Base: fine-tuning de `yolov8s-seg.pt` sobre DRespNeT filtrado a 11 clases
+- Dataset: DRespNeT (Cranfield University, CC BY 4.0),
+  https://arxiv.org/abs/2508.16016
+- Metricas propias en test: Box mAP@50 ~= 0.30, Mask mAP@50 ~= 0.31
 
-## Clases del modelo (11, IDs 0-10)
+## CAVEAT CRITICO — Domain Shift
 
-| ID | Clase | Significado |
-|---|---|---|
-| 0 | `civilian_visible` | civil visible individual |
-| 1 | `group_of_civilians` | grupo de civiles |
-| 2 | `rescue_team` | equipo de rescate |
-| 3 | `rubble` | escombros generales |
-| 4 | `debris_heavy` | escombro pesado |
-| 5 | `debris_light` | escombro liviano |
-| 6 | `debris_moderate` | escombro moderado |
-| 7 | `entry_door_accessible` | puerta transitable |
-| 8 | `entry_door_blocked` | puerta bloqueada |
-| 9 | `entry_window_accessible` | ventana transitable |
-| 10 | `entry_window_blocked` | ventana bloqueada |
+Modelo entrenado con **imagenes AEREAS (dron/UAV)**. Con camara
+terrestre/horizontal hay domain shift significativo: la deteccion de
+rubble/debris/accesos es menos confiable que en el paper (92.7% mAP con
+28 clases). NO prometer deteccion perfecta en demo — limitacion conocida
+que requiere re-entrenamiento con datos terrestres para mejorar.
+
+## Las 11 Clases (IDs 0-10)
+
+| ID | Clase | Grupo | Significado |
+|---|---|---|---|
+| 0 | `civilian_visible` | CIVILIAN | Civil visible individual |
+| 1 | `group_of_civilians` | CIVILIAN | Grupo de civiles |
+| 2 | `rescue_team` | RESCUE | Equipo de rescate |
+| 3 | `rubble` | HAZARD | Escombros generales |
+| 4 | `debris_heavy` | HAZARD | Escombro pesado |
+| 5 | `debris_light` | HAZARD | Escombro liviano |
+| 6 | `debris_moderate` | HAZARD | Escombro moderado |
+| 7 | `entry_door_accessible` | ACCESS | Puerta transitable |
+| 8 | `entry_door_blocked` | BLOCKED | Puerta bloqueada |
+| 9 | `entry_window_accessible` | ACCESS | Ventana transitable |
+| 10 | `entry_window_blocked` | BLOCKED | Ventana bloqueada |
+
+## Constantes de Grupo
 
 ```python
 ACCESS_CLASSES = {"entry_door_accessible", "entry_window_accessible"}
+HAZARD_CLASSES = {"rubble", "debris_heavy", "debris_light", "debris_moderate"}
+CIVILIAN_CLASSES = {"civilian_visible", "group_of_civilians"}
+RESCUE_CLASSES = {"rescue_team"}
+BLOCKED_CLASSES = {"entry_door_blocked", "entry_window_blocked"}
+
+CONF_ENV_DEFAULT = 0.35
 ```
-Solo estas 2 clases cuentan como "acceso" para la ruta de rescate; las
-`*_blocked` se detectan/muestran pero NO se usan como destino de ruta.
 
-## CAVEAT CRITICO — domain shift
-
-El modelo fue entrenado con **imagenes aereas** (vista desde dron). El
-robot/camara de UKUCHA es **terrestre/horizontal**. Esto genera un
-domain shift real: rubble/debris/accesos se detectan con menos
-confianza que en el paper original.
-
-Metricas del modelo propio en su test set: **Box mAP@50 ~= 0.30,
-Mask mAP@50 ~= 0.31** (comparado a 92.7% del paper con 28 clases y mas
-datos). No prometer deteccion perfecta de escombros en demo — es una
-limitacion conocida y documentada, no un bug a "arreglar" sin re-entrenar
-con datos terrestres.
-
-## Costo computacional
-
-Es el detector mas caro de los 3 (segmentacion + mascaras). En el
-pipeline unificado (`ukucha_detector.py`) se corre cada N frames
-(parametro `--env-every`, default 5) en vez de cada frame, para no
-tirar el FPS general. Fall detector y EPP detector si corren cada frame.
-
-## Interfaz esperada (`RescueDetector`)
+## Interfaz — RescueDetector
 
 ```python
 class RescueDetector:
-    def __init__(self, model_path="models/drespnet_best.pt", device=None): ...
-    def process(self, frame, conf_env=0.35):
-        # NO dibuja in-place (es modelo de segmentacion)
-        # retorna el objeto `result` de ultralytics (o None)
-    def extract_access(self, result, conf_env=0.35) -> list[tuple[str, list[float]]]:
-        # retorna [(nombre_clase, [x1,y1,x2,y2]), ...] solo para ACCESS_CLASSES
-    def count_detections(self, result) -> int
+    def __init__(self, model_path=MODELO_DRESPNET, device=None): ...
+
+    def process(self, infer_frame, conf_env=0.35):
+        # NO dibuja in-place (modelo de segmentacion)
+        # Retorna objeto `result` de ultralytics o None
+        # Para dibujar: result.plot(img=canvas)
+
+    def extract_access(self, result, conf_env=0.35) -> list[tuple[str, list]]:
+        # Retorna [(nombre, [x1,y1,x2,y2]), ...] solo ACCESS_CLASSES
+
+    def extract_hazards(self, result, conf_env=0.35) -> dict:
+        # Retorna:
+        # {
+        #   "hazards": [(name, box, conf), ...],      # rubble/debris
+        #   "civilians": [(name, box, conf), ...],     # civilian_visible/group
+        #   "rescue_teams": [(name, box, conf), ...],  # rescue_team
+        #   "blocked": [(name, box, conf), ...],       # door/window blocked
+        # }
+
+    def count_detections(self, result) -> int:
+        # Total de detecciones (todas las clases)
 ```
 
-Para dibujar el resultado sobre un frame: usar `result.plot(img=frame)`
-(fusiona mascaras/cajas sobre el frame ya anotado por otras capas, en
-vez de generar un frame nuevo desde cero).
+### Uso de extract_access() vs extract_hazards()
 
-## Bugs a evitar
+`extract_access()` devuelve solo accesos transitables (para rutas de rescate).
+`extract_hazards()` devuelve las 8 clases restantes agrupadas por tipo.
+Ambos metodos operan sobre el mismo `result` — se llaman uno despues del otro.
 
-- **No confundir `predict()` con `track()`** — a diferencia del EPP
-  detector, aca NO hace falta tracking de IDs (el entorno no "se mueve"
-  frame a frame de forma relevante), usar `predict()` simple.
-- **No correr cada frame sin necesidad** — es el cuello de botella de
-  VRAM/FPS del pipeline. Respetar `env_every`.
-- **No usar clases `*_blocked` como destino de ruta de rescate** — solo
-  `entry_door_accessible` y `entry_window_accessible` son transitables.
+## Como se Usa en el Orquestador
+
+```python
+# Cada N frames:
+result = rescue_detector.process(infer_frame, conf_env=args.conf_env)
+frame[:] = result.plot(img=frame)  # dibujar mascaras/cajas
+
+# Cada frame (reusa last_env_result):
+accesses = rescue_detector.extract_access(result)
+env_info = rescue_detector.extract_hazards(result)
+hazards = env_info["hazards"]       # → fusion con EPP bodyparts
+civilians = env_info["civilians"]   # → labels de civil detectado
+rescue_teams = env_info["rescue_teams"]  # → contador en HUD
+blocked = env_info["blocked"]       # → draw_blocked_access()
+```
+
+La fusion cruzada con EPP (`classify_rubble_victims()`) esta en
+`ukucha_detector.py`, NO en este modulo.
+
+## Costo Computacional
+
+Es el detector MAS CARO (segmentacion + mascaras). En el pipeline unificado
+se corre cada `--env-every` frames (default 5). Fall y EPP corren cada frame.
+
+VRAM estimada: ~45MB (yolov8s-seg es mediano).
+
+## Standalone
+
+```bash
+venv\Scripts\python.exe detectors/rescue_detector.py
+```
+
+Abre webcam, muestra detecciones de entorno con mascaras. Imprime advertencia
+de domain shift al iniciar. Tecla 'q' para salir.
+
+## Bugs a Evitar
+
+- **NO usar `track()` aqui** — el entorno no se mueve, `predict()` simple es
+  suficiente y mas eficiente.
+- **NO correr cada frame** — segmentacion es costosa, respetar `env_every`.
+- **NO usar clases `*_blocked` como destino de ruta de rescate** — solo las
+  `*_accessible` son transitables.
+- **Domain shift es REAL** — el modelo fue entrenado con vistas aereas. Con
+  camara terrestre/indoor, las cortinas pueden confundirse con accesos
+  bloqueados, objetos grandes con rubble, etc. Confianza baja es esperada.
 
 ## Verificacion
 
-1. Correr `python detectors/rescue_detector.py` standalone con webcam.
-2. Confirmar que imprime la advertencia de domain shift al iniciar.
-3. Sobre imagenes de escombros reales (o `datasets/drespnet_ukucha/test/images/`
-   si el dataset esta disponible), confirmar que produce alguna deteccion
-   (aunque sea de baja confianza) — no debe crashear ni devolver `None`
-   en `result` para una imagen valida.
+1. `python detectors/rescue_detector.py` → webcam abre, advertencia de domain shift
+2. Sobre imagenes aereas de escombros: produce detecciones (aunque baja confianza)
+3. No crashea con `result=None` (frame sin detecciones)
+4. `extract_hazards()` devuelve dict con las 4 listas (pueden estar vacias)
+5. `extract_access()` solo devuelve ACCESS_CLASSES (no blocked)
 
-## References
+## Referencias
 
-- Script de referencia original: `run_ukucha_dual.py` (funcion `extract_access`)
-  del repo del compañero (Anderbstz/data), adaptado a modulo standalone aqui.
-- Skill de entrenamiento original (repo del compañero):
-  `ukucha-drespnet-training` — filtrado de clases, hiperparametros de entrenamiento
-- Skill relacionada: `ukucha/epp-detector.md`, `ukucha/fall-detector.md`
+- Script original: `run_ukucha_dual.py` (funcion `extract_access`) del repo
+  del compañero (Anderbstz/data)
 - DRespNeT paper: https://arxiv.org/abs/2508.16016
+- Skills relacionadas: `ukucha/epp-detector.md`, `ukucha/fall-detector.md`

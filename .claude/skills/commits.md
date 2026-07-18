@@ -28,7 +28,7 @@ Usa **Conventional Commits** en español con esta estructura:
 
 | Alcance | Archivos |
 |---------|----------|
-| `detector` | webcam_fall.py — logica de deteccion |
+| `detector` | ukucha_detector.py, detectors/*.py, webcam_fall.py |
 | `server` | server.py — backend FastAPI |
 | `config` | .gitignore, requirements.txt, configs |
 | `skills` | .claude/skills/ |
