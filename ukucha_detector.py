@@ -39,6 +39,7 @@ COL_ROUTE = (0, 255, 255)
 # Evidencia de victimas confirmadas (snapshot + registro CSV)
 DET_DIR = Path(__file__).resolve().parent / "outputs" / "detections"
 CONFIRM_FRAMES = 3  # frames que una victima debe persistir para registrarse
+DEDUP_IOU = 0.3     # IoU minimo para considerar que dos bboxes son la misma persona
 
 
 class ServerNotifier:
@@ -93,6 +94,7 @@ class WebcamStream:
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         self.ret, self.frame = self.cap.read()
+        self._lock = threading.Lock()
         self.running = True
         self.thread = threading.Thread(target=self.update, args=())
         self.thread.daemon = True
@@ -102,14 +104,16 @@ class WebcamStream:
         while self.running:
             ret, frame = self.cap.read()
             if ret:
-                self.ret = ret
-                self.frame = frame
+                with self._lock:
+                    self.ret = ret
+                    self.frame = frame
             time.sleep(0.005)
 
     def read(self):
-        if self.frame is None:
-            return False, None
-        return self.ret, self.frame.copy()
+        with self._lock:
+            if self.frame is None:
+                return False, None
+            return self.ret, self.frame.copy()
 
     def stop(self):
         self.running = False
@@ -129,6 +133,20 @@ def _center(xyxy):
     return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
 
 
+def _iou(a, b):
+    x1 = max(a[0], b[0]); y1 = max(a[1], b[1])
+    x2 = min(a[2], b[2]); y2 = min(a[3], b[3])
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _inside_box(pt, box):
+    return box[0] <= pt[0] <= box[2] and box[1] <= pt[1] <= box[3]
+
+
 def link_victims_access(frame, victims, accesses, max_dist):
     """Dibuja la ruta de rescate desde cada victima al acceso transitable mas cercano."""
     n_links = 0
@@ -136,7 +154,10 @@ def link_victims_access(frame, victims, accesses, max_dist):
         vc = _center(vbox)
         best, best_d = None, 1e12
         for _, abox in accesses:
-            d = hypot(vc[0] - _center(abox)[0], vc[1] - _center(abox)[1])
+            ac = _center(abox)
+            if _inside_box(ac, vbox):
+                continue
+            d = hypot(vc[0] - ac[0], vc[1] - ac[1])
             if d < best_d:
                 best_d, best = d, abox
         if best is not None and best_d <= max_dist:
@@ -174,8 +195,32 @@ def main():
                              "eventos de deteccion. Si se omite, no se envia nada (default).")
     args = parser.parse_args()
 
+    args.conf_victim = max(0.0, min(1.0, args.conf_victim))
+    args.conf_epp = max(0.0, min(1.0, args.conf_epp))
+    args.conf_env = max(0.0, min(1.0, args.conf_env))
+    args.route_frac = max(0.0, min(1.0, args.route_frac))
+    args.env_every = max(1, args.env_every)
+
+    if args.no_fall and args.no_epp and args.no_rescue:
+        print("ADVERTENCIA: todos los detectores estan desactivados "
+              "(--no-fall --no-epp --no-rescue). Solo se mostrara la camara.")
+
     device = pick_device()
     print(f"Dispositivo: {'cuda:0' if device == 0 else device}")
+
+    models_dir = Path(__file__).resolve().parent / "models"
+    required_models = []
+    if not args.no_fall:
+        required_models.append(("yolov8n.pt", "fall detector"))
+    if not args.no_epp:
+        required_models.append(("epp_yolo8m.pt", "EPP detector"))
+    if not args.no_rescue:
+        required_models.append(("drespnet_best.pt", "rescue detector"))
+    for fname, desc in required_models:
+        if not (models_dir / fname).exists():
+            print(f"ERROR: no se encontro models/{fname} (requerido por {desc}).")
+            print(f"  Colocar el archivo en: {models_dir / fname}")
+            return
 
     notifier = ServerNotifier(args.server_url)
     if notifier.enabled:
@@ -195,7 +240,7 @@ def main():
     if not cam.running:
         return
 
-    window_name = "UKUCHA — Deteccion Integral (caidas + EPP + rescate)"
+    window_name = "UKUCHA - Deteccion Integral (caidas + EPP + rescate)"
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(window_name, 1280, 720)
 
@@ -204,6 +249,10 @@ def main():
     last_env_result = None
     victim_seen = {}    # track_id (EPP) -> frames consecutivos visto
     logged_ids = set()  # track_id ya registrados con snapshot+CSV
+    logged_boxes = {}   # track_id -> ultimo bbox conocido (para dedup espacial)
+    victim_last_frame = {}  # track_id -> ultimo frame_idx donde se vio
+    PRUNE_INTERVAL = 300    # podar cada N frames (~10s a 30fps)
+    PRUNE_STALE = 900       # borrar IDs no vistos en N frames (~30s)
     prev_alerta_caida = False
     prev_critica_caida = False
 
@@ -214,6 +263,7 @@ def main():
         while True:
             ret, frame = cam.read()
             if not ret or frame is None:
+                time.sleep(0.01)
                 continue
             frame_idx += 1
             h, w = frame.shape[:2]
@@ -284,20 +334,30 @@ def main():
             # EVIDENCIA: confirmar y registrar victimas nuevas (requiere track_id
             # del EPP detector; victimas sin id estable -detecciones sueltas de
             # una sola vez- no se confirman para evitar falsos positivos)
-            for tid, _ in victims:
+            for tid, vbox in victims:
                 if tid is None:
                     continue
                 victim_seen[tid] = victim_seen.get(tid, 0) + 1
+                victim_last_frame[tid] = frame_idx
                 if victim_seen[tid] == CONFIRM_FRAMES and tid not in logged_ids:
+                    already = any(_iou(vbox, lb) >= DEDUP_IOU
+                                  for lb in logged_boxes.values())
+                    if already:
+                        logged_ids.add(tid)
+                        continue
                     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                     snap = DET_DIR / f"victima_{tid}_{ts}.jpg"
-                    cv2.imwrite(str(snap), frame)
+                    if not cv2.imwrite(str(snap), frame):
+                        print(f"[EVIDENCIA] ADVERTENCIA: no se pudo guardar {snap.name}")
                     with open(csv_path, "a", newline="", encoding="utf-8") as f:
                         csv.writer(f).writerow([ts, tid, snap.name])
                     logged_ids.add(tid)
+                    logged_boxes[tid] = vbox
                     print(f"[EVIDENCIA] Victima #{tid} confirmada -> {snap.name}")
                     notifier.send({"tipo": "victima_confirmada", "victim_id": tid,
                                    "snapshot": snap.name})
+                elif tid in logged_boxes:
+                    logged_boxes[tid] = vbox
 
             # Notificar al server SOLO en transiciones (borde de subida), no
             # cada frame — evita spam si el estado se mantiene por segundos
@@ -307,6 +367,13 @@ def main():
             elif hay_alerta_caida and not prev_alerta_caida:
                 notifier.send({"tipo": "caida_detectada"})
             prev_alerta_caida, prev_critica_caida = hay_alerta_caida, hay_critica_caida
+
+            if frame_idx % PRUNE_INTERVAL == 0:
+                stale = [t for t, f in victim_last_frame.items()
+                         if frame_idx - f > PRUNE_STALE and t not in logged_ids]
+                for t in stale:
+                    victim_seen.pop(t, None)
+                    victim_last_frame.pop(t, None)
 
             # HUD
             now_wall = time.time()
