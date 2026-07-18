@@ -70,6 +70,157 @@ ukucha-fall-detector/
 └── .claude/skills/ukucha/      # Estos skills
 ```
 
+## Constantes de Color (BGR) — ukucha_detector.py
+
+```python
+COL_ROUTE         = (0, 255, 255)    # amarillo — linea de ruta de rescate
+COL_RUBBLE_VICTIM = (180, 0, 180)    # magenta — persona bajo escombros
+COL_RUBBLE_ZONE   = (0, 140, 140)    # teal — zona de escombros sin persona
+COL_BLOCKED       = (0, 0, 180)      # rojo oscuro — acceso bloqueado
+COL_CIVILIAN      = (200, 100, 0)    # azul-naranja — civil detectado por DRespNeT
+COL_INDICIO       = (0, 165, 255)    # ambar — indicios de persona (bodyparts aisladas)
+```
+
+## Constantes Nombradas — ukucha_detector.py
+
+```python
+DET_DIR = Path(__file__).resolve().parent / "outputs" / "detections"
+CONFIRM_FRAMES = 3   # frames que una victima debe persistir para registrarse
+DEDUP_IOU = 0.3      # IoU minimo para considerar que dos bboxes son la misma persona
+PRUNE_INTERVAL = 300 # podar cada N frames (~10s a 30fps)  — definida dentro de main()
+PRUNE_STALE = 900    # borrar IDs no vistos en N frames (~30s) — definida dentro de main()
+```
+
+`PRUNE_INTERVAL` y `PRUNE_STALE` son variables locales de `main()` (no constantes de
+modulo como las demas), pero cumplen el mismo rol de configuracion fija.
+
+## BODYPART_ES — Diccionario de Traduccion
+
+Definido de forma independiente y duplicada en `ukucha_detector.py` y en
+`detectors/epp_detector.py` (mismo contenido, sin import compartido):
+
+```python
+BODYPART_ES = {
+    "head": "cabeza",
+    "face": "rostro",
+    "hands": "manos",
+    "foot": "pie",
+}
+```
+
+## WebcamStream — Captura en Hilo Aparte
+
+```python
+class WebcamStream:
+    def __init__(self, src=0):
+        self.cap = cv2.VideoCapture(src)
+        # si no abre: running=False, mensaje de error con el indice pedido
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        self.ret, self.frame = self.cap.read()   # primer frame sincronico
+        self._lock = threading.Lock()
+        self.thread = threading.Thread(target=self.update, args=())
+        self.thread.daemon = True                # hilo daemon: no bloquea salida del proceso
+        self.thread.start()
+
+    def update(self):
+        while self.running:
+            ret, frame = self.cap.read()
+            if ret:
+                with self._lock:
+                    self.ret, self.frame = ret, frame
+            time.sleep(0.005)   # cede CPU, evita busy-loop a 100%
+
+    def read(self):
+        with self._lock:
+            if self.frame is None:
+                return False, None
+            return self.ret, self.frame.copy()   # copia bajo lock: thread-safe,
+                                                    # evita que el loop principal lea
+                                                    # un frame mutado a mitad de escritura
+```
+
+Resolucion fija 1280x720 solicitada via `CAP_PROP_FRAME_WIDTH`/`HEIGHT` (la
+camara puede ignorarla si no la soporta). `read()` siempre devuelve una copia
+(`.copy()`), nunca una referencia directa al buffer interno.
+
+## pick_device() — Seleccion de Dispositivo
+
+```python
+def pick_device():
+    try:
+        import torch
+        return 0 if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+```
+
+Intenta `torch.cuda.is_available()`; retorna `0` (indice de GPU para
+ultralytics) si hay CUDA disponible, `"cpu"` en cualquier otro caso (incluye
+`ImportError` si torch no esta instalado). Se imprime en consola como
+`cuda:0` o `cpu` segun corresponda.
+
+## Validacion de Modelos al Inicio
+
+Antes de instanciar los detectores, `main()` arma la lista de modelos
+requeridos segun que capas esten activas (`--no-fall`/`--no-epp`/`--no-rescue`)
+y verifica que cada archivo exista en `models/`:
+
+```python
+required_models = []
+if not args.no_fall:   required_models.append(("yolov8n.pt", "fall detector"))
+if not args.no_epp:    required_models.append(("epp_yolo8m.pt", "EPP detector"))
+if not args.no_rescue: required_models.append(("drespnet_best.pt", "rescue detector"))
+for fname, desc in required_models:
+    if not (models_dir / fname).exists():
+        print(f"ERROR: no se encontro models/{fname} (requerido por {desc}).")
+        print(f"  Colocar el archivo en: {models_dir / fname}")
+        return
+```
+
+Si falta un modelo requerido, el programa imprime el nombre del archivo, la
+capa que lo necesita, y la ruta absoluta exacta donde debe colocarse, y
+termina (`return`) sin abrir camara ni cargar ningun modelo.
+
+## Ventana y HUD
+
+Nombre exacto de la ventana OpenCV: `"UKUCHA - Deteccion Integral (caidas + EPP + rescate)"`
+(`cv2.WINDOW_NORMAL`, resize a 1280x720).
+
+### banner()
+
+```python
+def banner(frame, text, y, color=(255, 255, 255)):
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+    cv2.rectangle(frame, (5, y - th - 6), (15 + tw, y + 4), (0, 0, 0), -1)
+    cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
+```
+
+Dibuja un rectangulo negro solido de fondo (padding: 5px izquierda, 6px arriba
+del texto, 15px derecha, 4px abajo) y el texto encima. `y` es la coordenada
+base del texto (no del rectangulo); se usa para apilar banners en lineas fijas
+(28, 56, 84, 112...).
+
+### Gramatica del Banner de Bodyparts
+
+```python
+partes_unicas = sorted(set(BODYPART_ES.get(nm, nm) for _, nm, _ in bodyparts))
+if len(partes_unicas) == 1:
+    detalle = partes_unicas[0]
+else:
+    detalle = ", ".join(partes_unicas[:-1]) + " y " + partes_unicas[-1]
+banner(frame, f"INDICIO DE PERSONA - {detalle} detectada(s)", 112, COL_INDICIO)
+```
+
+- 1 parte unica: `"cabeza detectada(s)"` (sin coma ni "y").
+- 2+ partes unicas: todas separadas por coma excepto la ultima, unida con
+  `" y "` — ej. `"cabeza, manos y pie detectada(s)"`.
+- El sufijo `"detectada(s)"` es literal y fijo, no varia con la cantidad
+  (no hay pluralizacion real del verbo, solo el `(s)` entre parentesis).
+- `partes_unicas` viene de un `set()` ordenado alfabeticamente
+  (`sorted`), por lo que el orden de aparicion NO respeta el orden de
+  deteccion sino el alfabetico en español.
+
 ## Pipeline Unificado — ukucha_detector.py
 
 ### Flujo por Frame
@@ -107,6 +258,52 @@ datos logicos (`accesses`, `hazards`, etc.) se REUSAN entre recalculos
 porque el entorno fisico no cambia rapido. Pero el DIBUJO (`result.plot()`)
 solo se aplica en el frame donde se recalculo — si se dibujara sobre frames
 salteados, las cajas quedarian en posiciones de N frames atras.
+
+## Rutas de Rescate — link_victims_access()
+
+```python
+def link_victims_access(frame, victims, accesses, max_dist):
+    for _, vbox, _ in victims:
+        vc = _center(vbox)
+        best, best_d = None, 1e12
+        for _, abox in accesses:
+            ac = _center(abox)
+            if _inside_box(ac, vbox):
+                continue   # skip guard: el acceso esta DENTRO de la propia
+                           # caja de la victima (falso "acceso" superpuesto,
+                           # no una ruta real hacia otro punto)
+            d = hypot(vc[0] - ac[0], vc[1] - ac[1])
+            if d < best_d:
+                best_d, best = d, abox
+        if best is not None and best_d <= max_dist:
+            # dibuja linea COL_ROUTE + texto "RUTA DE RESCATE" en el punto medio
+            ...
+```
+
+Guard clave: si el centro del acceso cae DENTRO del bbox de la victima
+(`_inside_box(ac, vbox)`), ese acceso se descarta para esa victima — evita
+trazar una "ruta" de la victima hacia si misma cuando el acceso y la victima
+se solapan espacialmente. Solo se conecta al acceso transitable mas cercano
+que este fuera de la propia caja, y solo si la distancia esta dentro de
+`max_dist` (`--route-frac * diagonal_del_frame`).
+
+## _overlaps() — Helper de Superposicion
+
+```python
+def _overlaps(box_a, box_b):
+    """True if center of box_a is inside box_b or IoU > 0.1."""
+    ca = _center(box_a)
+    if _inside_box(ca, box_b):
+        return True
+    return _iou(box_a, box_b) > 0.1
+```
+
+Dos condiciones alternativas (OR): (1) el CENTRO de `box_a` cae dentro de
+`box_b` — util cuando `box_a` es pequeño (ej. un bodypart) y queda contenido
+en un hazard grande; (2) IoU > 0.1 — umbral bajo deliberado para capturar
+superposiciones parciales sin exigir gran solapamiento. Se usa en
+`classify_rubble_victims()` para cruzar bodyparts/victimas/civiles/caidas
+contra hazards de DRespNeT.
 
 ## Fusion EPP x DRespNeT — classify_rubble_victims()
 

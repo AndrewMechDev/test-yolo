@@ -27,6 +27,18 @@ numpy==1.26.4
 
 Modelo YOLO: `models/yolov8n.pt` (anclado a models/, no depende de cwd).
 
+MediaPipe Pose se instancia con:
+
+```python
+self.pose = mp_pose.Pose(
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5,
+)
+```
+
+(en `webcam_fall.py` es el mismo config, pasado como context manager `with
+mp_pose.Pose(...) as pose:`).
+
 ## Pipeline Completo
 
 ```
@@ -35,7 +47,7 @@ Frame (infer_frame limpio)
     ▼
 YOLO v8n (clase 0, conf >= 0.40)
     │
-    ├── Filtro: alto >= 60px, ancho >= 20px
+    ├── Filtro: alto >= 60px (MIN_ALTO_BBOX), ancho >= 20px (inline, sin constante nombrada)
     ├── Filtro: aspect ratio >= 0.20
     ├── Filtro: cache no-persona (5 frames sin pose → objeto gris)
     │
@@ -78,6 +90,9 @@ MODELO_YOLO = "models/yolov8n.pt"     # path anclado a models/
 MIN_VISIBILIDAD = 0.5                  # landmarks principales
 MIN_VISIBILIDAD_PARCIAL = 0.3         # landmarks secundarios
 MIN_ALTO_BBOX = 60                     # px minimos de alto
+MIN_KEYPOINTS_PARCIAL = 3             # DEFINIDA PERO NUNCA USADA (dead code,
+                                        # presente tanto en fall_detector.py
+                                        # como en webcam_fall.py)
 MIN_CONFIANZA_YOLO = 0.40             # confianza minima YOLO
 UMBRAL_SCORE_CAIDO = 0.40             # >= → EN EL SUELO
 UMBRAL_SCORE_CAYENDO = 0.25           # >= → CAYENDO
@@ -138,6 +153,24 @@ Peso bajo porque engaña con personas sentadas.
 
 `score = sum(senal_i * peso_i) / sum(pesos disponibles)` — normalizacion
 dinamica permite funcionar con senales faltantes.
+
+## _landmark_en_frame() — Utilidad de Validacion de Borde
+
+```python
+def _landmark_en_frame(lm_entry):
+    """Verifica que el landmark este dentro del frame (no hallucinado en bordes)."""
+    return 0.05 < lm_entry.x < 0.95 and 0.05 < lm_entry.y < 0.95
+```
+
+Funcion standalone (no metodo de clase) usada como filtro compuesto junto con
+`_vis()`/`_vis_parcial()` en tres lugares: `evaluar_visibilidad()` (conteo de
+hombros/caderas/cuerpo real), el calculo de `visibles` para la señal de
+compactacion en `calcular_score_caida()`, y de forma implicita en cualquier
+landmark que se use para senales geometricas. Recibe un unico landmark
+(`lm_entry`, con atributos `.x`/`.y` normalizados 0-1) y rechaza los que caen
+en el 5% de margen de cada borde — MediaPipe puede "alucinar" coordenadas para
+puntos ocluidos o fuera de camara en vez de marcarlos como no visibles, y ese
+margen filtra esos casos aunque la visibilidad reportada sea alta.
 
 ## Filtro Anatomico — es_plausible_humano()
 
@@ -247,6 +280,35 @@ Si MediaPipe encuentra pose de nuevo → reset contador.
 5. Levantarse → RECUPERANDOSE → DE PIE
 6. Silla/manta → "objeto? no-humano" (gris), sin alerta
 7. Solo cara visible → PARCIAL (~estado), sin alerta
+
+## Divergencias con webcam_fall.py
+
+`webcam_fall.py` mantiene su PROPIA copia de la logica de deteccion (no
+importa de `detectors/fall_detector.py`). El core matematico (las 5 senales,
+`PersonState`, `PersonTracker`, umbrales) es identico byte-a-byte entre ambos
+archivos, pero **NO es correcto decir "misma logica"** sin matices: hay
+diferencias funcionales reales en el flujo de captura, CLI, y renderizado que
+`FallDetector.process()` no replica y viceversa:
+
+| Aspecto | `webcam_fall.py` | `detectors/fall_detector.py` (clase `FallDetector`) |
+|---|---|---|
+| `es_plausible_humano()` | **AUSENTE por completo** — no filtra objetos con geometria no-humana | Presente, descarta "objeto? no-humano" |
+| CLI | `sys.argv` directo (`sys.argv[1]` como indice o ruta de video) | N/A — es una clase, el CLI vive en `ukucha_detector.py` (usa `argparse`) |
+| Dibujo de landmarks | Dibuja sobre el crop `persona`, luego copia de vuelta: `frame[y1c:y2c, x1c:x2c] = persona` | Dibuja sobre una VISTA (`canvas_crop = canvas[y1c:y2c, x1c:x2c]`) — muta `canvas` in-place, sin copia posterior |
+| Fullscreen | Toggle con tecla `'f'` via `cv2.WND_PROP_FULLSCREEN` / `cv2.setWindowProperty` | No existe (sin manejo de teclado propio, lo controla `ukucha_detector.py`) |
+| Enumeracion de camaras | Si falla `cap.isOpened()`, escanea indices 0-4 y reporta resoluciones disponibles | No existe — `WebcamStream` de `ukucha_detector.py` solo reporta error del indice pedido |
+| Warm-up de camara | 5x `cap.read()` descartados antes del loop principal | No existe |
+| Fuente de video | Soporta indice de camara O ruta de archivo de video (`sys.argv[1]`, cae a `str` si no es `int`) | Solo recibe `infer_frame` ya capturado — la fuente la resuelve el caller |
+| Locale | `os.environ["LC_ALL"] = "en_US.UTF-8"` al tope del modulo | No presente |
+| Texto de pie de pagina | `"UKUCHA Fall Detector \| 'q' salir \| 'f' fullscreen"` | N/A (el pipeline unificado dibuja su propio footer: `"UKUCHA \| 'q' salir"`) |
+| Posicion de alertas | Coordenadas absolutas: emergencia en `(30, 60)`/`(30, 100)`, caida en `(30, 70)` | Coordenadas relativas al alto del frame: `(30, h-90)`/`(30, h-55)`, caida en `(30, h-60)` |
+| `_TORSO_LM` | Definida (`[LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_HIP, RIGHT_HIP]`) pero, igual que `MIN_KEYPOINTS_PARCIAL`, no se usa en ningun calculo | No existe esta lista |
+| Nombre de ventana | `"UKUCHA Fall Detector"` | N/A (usa `"UKUCHA - Deteccion Integral (caidas + EPP + rescate)"` desde `ukucha_detector.py`) |
+
+Conclusion: el algoritmo de scoring/estados es identico, pero `webcam_fall.py`
+es MENOS seguro (sin `es_plausible_humano()`) y MAS autonomo (maneja su propia
+captura, CLI y ventana) que la clase reusable. No asumir que corregir un bug
+en un archivo lo corrige en el otro — son copias independientes.
 
 ## Referencias
 
