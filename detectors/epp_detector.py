@@ -31,7 +31,7 @@ COL_RESCUER = (0, 200, 0)     # verde
 COL_EQUIP = (0, 165, 255)     # naranja
 
 CONF_VICTIM_DEFAULT = 0.25    # umbral bajo: recall de victimas/personas
-CONF_EPP_DEFAULT = 0.45       # umbral alto: menos ruido de EPP
+CONF_EPP_DEFAULT = 0.30       # umbral para EPP de rescatista (casco/chaleco)
 
 
 def _center(xyxy):
