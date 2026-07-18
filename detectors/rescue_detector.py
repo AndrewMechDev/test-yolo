@@ -26,6 +26,10 @@ from ultralytics import YOLO
 MODELO_DRESPNET = str(Path(__file__).resolve().parents[1] / "models" / "drespnet_best.pt")
 
 ACCESS_CLASSES = {"entry_door_accessible", "entry_window_accessible"}
+HAZARD_CLASSES = {"rubble", "debris_heavy", "debris_light", "debris_moderate"}
+CIVILIAN_CLASSES = {"civilian_visible", "group_of_civilians"}
+RESCUE_CLASSES = {"rescue_team"}
+BLOCKED_CLASSES = {"entry_door_blocked", "entry_window_blocked"}
 
 CONF_ENV_DEFAULT = 0.35
 
@@ -70,6 +74,31 @@ class RescueDetector:
             if name in ACCESS_CLASSES:
                 out.append((name, [float(v) for v in b.xyxy[0]]))
         return out
+
+    def extract_hazards(self, result, conf_env=CONF_ENV_DEFAULT):
+        """Extract rubble/debris, civilians, rescue teams, and blocked access."""
+        empty = {"hazards": [], "civilians": [], "rescue_teams": [], "blocked": []}
+        if result is None or result.boxes is None:
+            return empty
+        names = self.model.names
+        hazards, civilians, rescue_teams, blocked = [], [], [], []
+        for b in result.boxes:
+            conf = float(b.conf[0])
+            if conf < conf_env:
+                continue
+            name = names.get(int(b.cls[0]), str(int(b.cls[0])))
+            box = [float(v) for v in b.xyxy[0]]
+            entry = (name, box, conf)
+            if name in HAZARD_CLASSES:
+                hazards.append(entry)
+            elif name in CIVILIAN_CLASSES:
+                civilians.append(entry)
+            elif name in RESCUE_CLASSES:
+                rescue_teams.append(entry)
+            elif name in BLOCKED_CLASSES:
+                blocked.append(entry)
+        return {"hazards": hazards, "civilians": civilians,
+                "rescue_teams": rescue_teams, "blocked": blocked}
 
     def count_detections(self, result):
         return 0 if (result is None or result.boxes is None) else len(result.boxes)

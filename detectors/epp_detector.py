@@ -33,6 +33,8 @@ COL_EQUIP = (0, 165, 255)     # naranja
 CONF_VICTIM_DEFAULT = 0.25    # umbral bajo: recall de victimas/personas
 CONF_EPP_DEFAULT = 0.30       # umbral para EPP de rescatista (casco/chaleco)
 
+BODYPART_ES = {"head": "cabeza", "face": "rostro", "hands": "manos", "foot": "pie"}
+
 
 def _center(xyxy):
     x1, y1, x2, y2 = xyxy
@@ -68,7 +70,9 @@ class EppDetector:
     Encapsula YOLO (yolo8m.pt, SH17) con tracking ByteTrack. Uso:
         ed = EppDetector()
         info = ed.process(frame)
-        # info = {"victims": [(tid, bbox), ...], "n_rescuer": int, "n_epp": int}
+        # info = {"victims": [(tid, bbox, confirmable), ...], "n_rescuer": int, "n_epp": int}
+        # confirmable=True: persona completa detectada (puede confirmarse como evidencia)
+        # confirmable=False: parte de cuerpo aislada (solo visual, no dispara evidencia)
     Dibuja directamente sobre el frame recibido (in-place).
     """
 
@@ -133,20 +137,24 @@ class EppDetector:
             else:
                 _label_box(canvas, pbox, COL_VICTIM,
                            f"VICTIMA{'' if tid is None else ' #' + str(tid)}")
-                victims.append((tid, pbox))
+                victims.append((tid, pbox, True))
 
+        isolated_parts = []
         for tid, nm, xy in parts:
             c = _center(xy)
             if any(_inside(c, pb) for _, pb in persons):
                 continue
+            nm_es = BODYPART_ES.get(nm, nm)
             _label_box(canvas, xy, COL_VICTIM,
-                       f"VICTIMA? {nm}{'' if tid is None else ' #' + str(tid)}")
-            victims.append((tid, xy))
+                       f"VICTIMA? {nm_es}{'' if tid is None else ' #' + str(tid)}")
+            victims.append((tid, xy, False))
+            isolated_parts.append((tid, nm, xy))
 
         for nm, xy, conf, _ in equip:
             _label_box(canvas, xy, COL_EQUIP, f"EPP:{nm} {conf:.2f}")
 
-        return {"victims": victims, "n_rescuer": n_rescuer, "n_epp": len(equip)}
+        return {"victims": victims, "n_rescuer": n_rescuer, "n_epp": len(equip),
+                "bodyparts": isolated_parts}
 
 
 def _standalone_main():

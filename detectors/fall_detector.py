@@ -136,6 +136,39 @@ def _landmark_en_frame(lm_entry):
     return 0.05 < lm_entry.x < 0.95 and 0.05 < lm_entry.y < 0.95
 
 
+def es_plausible_humano(landmarks, wl):
+    """
+    Filtro anti-falso-positivo: YOLO (clase 'person' generica COCO) a veces
+    confunde objetos con forma humanoide (silla con manta, ropa colgada,
+    maniqui) con una persona real. MediaPipe Pose, al recibir ese recorte,
+    SIEMPRE devuelve 33 landmarks (nunca falla), asi que fuerza un
+    'esqueleto' con geometria anatomicamente imposible.
+    Verifica que el ancho de hombros y el alto de torso (3D, world
+    landmarks) esten en una proporcion consistente con un cuerpo humano.
+    Rango deliberadamente amplio para no rechazar personas reales (torsos
+    largos/cortos, hombros anchos/angostos) — solo descarta geometrias
+    absurdas.
+    """
+    hombros_vis = [p for p in _SHOULDER_LM if _vis(landmarks, p)]
+    caderas_vis = [p for p in _HIP_LM if _vis_parcial(landmarks, p)]
+    if len(hombros_vis) < 2 or not caderas_vis:
+        return True  # sin suficientes puntos para evaluar, no bloquear
+
+    l_sh = wl[LM.LEFT_SHOULDER.value]
+    r_sh = wl[LM.RIGHT_SHOULDER.value]
+    ancho_hombros = math.hypot(l_sh.x - r_sh.x, l_sh.z - r_sh.z)
+
+    hombro_3d = _promedio_3d(wl, hombros_vis)
+    cadera_3d = _promedio_3d(wl, caderas_vis)
+    alto_torso = np.linalg.norm(cadera_3d - hombro_3d)
+
+    if alto_torso < 1e-4:
+        return False
+
+    ratio = ancho_hombros / alto_torso
+    return 0.15 <= ratio <= 3.0
+
+
 def evaluar_visibilidad(landmarks, alto_box, ancho_box, frame_h, frame_w):
     """
     Evalua que tan visible es el cuerpo.
@@ -591,6 +624,16 @@ class FallDetector:
                 continue
 
             wl = pose_result.pose_world_landmarks.landmark
+
+            if not es_plausible_humano(lm, wl):
+                # Geometria anatomicamente imposible: casi siempre YOLO
+                # confundio un objeto (silla+manta, ropa colgada) con una
+                # persona. Se descarta sin marcar estado ni disparar alerta.
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), (128, 128, 128), 1)
+                cv2.putText(canvas, "objeto? no-humano", (x1 + 5, y1 + 20),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (128, 128, 128), 1)
+                continue
+
             h_p, w_p = persona.shape[:2]
 
             try:
